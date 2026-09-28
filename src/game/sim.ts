@@ -1,14 +1,13 @@
 import {
-  BASE_POS, SLOTS, SPAWN_INTERVAL, TOWERS, TOWER_LEVEL_VULN, UNITS,
+  ABILITIES, BASE_POS, SALVAGE_RATIO, BLACKOUT, BOMBER, CHARGE, DEEPFREEZE, MAX_CHARGE, NITRO, ORBITAL, OVERCLOCK, PIP,
+  SLOTS, SPAWN_INTERVAL, TOWERS, UNITS, WAVE_START_CHARGE,
 } from './config';
 import { PATH_LENGTH, distance, pointAt } from './path';
 import type {
-  AttackSpec, Mine, Projectile, SimEvent, Sortie, Tank, Tower, TowerKind, UnitKind, Vec, WaveEntry,
+  AbilityKind, AttackSpec, Projectile, Side, SimEvent, Strike, Tank, Tower, TowerKind, UnitKind, Vec, WaveEntry,
 } from './types';
 
 const DT = 1 / 60;
-const SORTIE_SPEED = 85;
-const SORTIE_FIRE_RANGE = 150;
 
 let nextId = 1;
 function id() { return nextId++; }
@@ -17,16 +16,41 @@ export class Sim {
   tanks: Tank[] = [];
   towers: Tower[] = [];
   projectiles: Projectile[] = [];
-  sorties: Sortie[] = [];
-  mines: Mine[] = [];
+  strikes: Strike[] = [];
   events: SimEvent[] = [];
 
   waveQueue: WaveEntry[] = [];
   spawnTimer = 0;
   waveActive = false;
 
+  // combat powers
+  charge: Record<Side, number> = { atk: 0, def: 0 };
+  nitroT = 0;
+  overclockT = 0;
+
+  // per-wave bookkeeping (MVP, stats)
+  dmgByTower = new Map<number, number>();
+  killsByTower = new Map<number, number>();
+  towerKinds = new Map<number, TowerKind>();
+  towersLostThisWave = 0;
+
   private acc = 0;
-  private spawnLater: Tank[] = []; // splitter mites born mid-iteration
+  private spawnLater: Tank[] = [];
+  private lastHitBy = new Map<number, number>();
+
+  reset() {
+    this.tanks = [];
+    this.towers = [];
+    this.projectiles = [];
+    this.strikes = [];
+    this.events = [];
+    this.waveQueue = [];
+    this.waveActive = false;
+    this.nitroT = 0;
+    this.overclockT = 0;
+    this.charge = { atk: 0, def: 0 };
+    this.towerKinds.clear();
+  }
 
   // ---------- defender API ----------
   towerAt(slot: number): Tower | undefined {
@@ -39,11 +63,12 @@ export class Sim {
     const t: Tower = {
       id: id(), kind, level: 1, slot, pos: { ...SLOTS[slot] },
       hp: def.levels[0].hp, maxHp: def.levels[0].hp,
-      cooldown: 0.2, angle: -Math.PI / 2, suppressT: 0, disableT: 0, recoil: 0,
+      cooldown: 0.4, angle: -Math.PI / 2, disableT: 0, recoil: 0,
       invested: def.levels[0].cost,
-      dronesOut: 0, rechargeT: 0,
+      dronesOut: 0, rechargeT: 0, hitFlash: 0,
     };
     this.towers.push(t);
+    this.towerKinds.set(t.id, kind);
     this.events.push({ type: 'sfx', name: 'build' });
     return t;
   }
@@ -53,10 +78,9 @@ export class Sim {
     if (!t || t.level >= 3) return false;
     t.invested += TOWERS[t.kind].levels[t.level].cost;
     t.level += 1;
-    // upgrading repairs to the new, larger max
     t.maxHp = TOWERS[t.kind].levels[t.level - 1].hp;
     t.hp = t.maxHp;
-    this.events.push({ type: 'sfx', name: 'build' });
+    this.events.push({ type: 'sfx', name: 'upgrade' });
     return true;
   }
 
@@ -64,13 +88,12 @@ export class Sim {
     const t = this.towers.find((x) => x.id === towerId);
     if (!t || t.hp >= t.maxHp) return false;
     t.hp = t.maxHp;
-    this.events.push({ type: 'sfx', name: 'build' });
+    this.events.push({ type: 'sfx', name: 'repair' });
     return true;
   }
 
-  /** between rounds, surviving towers patch themselves up for free */
   healAllTowers() {
-    for (const t of this.towers) t.hp = t.maxHp;
+    for (const t of this.towers) { t.hp = t.maxHp; t.disableT = 0; }
   }
 
   sellTower(towerId: number): number {
@@ -78,7 +101,6 @@ export class Sim {
     if (i < 0) return 0;
     const refund = this.towers[i].invested;
     this.towers.splice(i, 1);
-    this.sorties = this.sorties.filter((s) => s.towerId !== towerId);
     this.events.push({ type: 'sfx', name: 'sell' });
     return refund;
   }
@@ -86,20 +108,26 @@ export class Sim {
   // ---------- attacker API ----------
   startWave(entries: WaveEntry[]) {
     this.waveQueue = [...entries];
-    this.spawnTimer = 0.3;
+    this.spawnTimer = 0.2;
     this.waveActive = true;
+    this.nitroT = 0;
+    this.overclockT = 0;
+    this.strikes = [];
+    this.charge = { atk: WAVE_START_CHARGE, def: WAVE_START_CHARGE };
+    this.dmgByTower.clear();
+    this.killsByTower.clear();
+    this.lastHitBy.clear();
+    this.towersLostThisWave = 0;
     this.clearOrdnance();
   }
 
-  /** no live rounds between waves — stale projectiles used to freeze on screen
-      and fire off when the next wave began */
   private clearOrdnance() {
     this.projectiles = [];
+    this.strikes = [];
     for (const t of this.towers) {
       t.dronesOut = 0;
       t.rechargeT = 0;
       t.lockTank = undefined;
-      t.lockTank2 = undefined;
     }
   }
 
@@ -107,11 +135,65 @@ export class Sim {
     return this.waveActive && this.waveQueue.length === 0 && this.tanks.length === 0;
   }
 
+  // ---------- combat powers ----------
+  canUse(side: Side, kind: AbilityKind): boolean {
+    return this.waveActive && this.charge[side] >= ABILITIES[kind].pips * PIP;
+  }
+
+  useAbility(side: Side, kind: AbilityKind, pos?: Vec): boolean {
+    const def = ABILITIES[kind];
+    if (def.side !== side || !this.canUse(side, kind)) return false;
+    if (def.targeted && !pos) return false;
+    this.charge[side] -= def.pips * PIP;
+
+    switch (kind) {
+      case 'nitro':
+        this.nitroT = NITRO.dur;
+        break;
+      case 'blackout':
+        for (const tw of this.towers) tw.disableT = Math.max(tw.disableT, BLACKOUT.dur);
+        break;
+      case 'carpet': {
+        const xs: number[] = [];
+        for (let i = 0; i < BOMBER.bombs; i++) {
+          const x = pos!.x + (i - (BOMBER.bombs - 1) / 2) * BOMBER.spacing;
+          xs.push(x);
+          this.strikes.push({
+            pos: { x, y: pos!.y }, t: BOMBER.fall + (x - BOMBER.startX) / BOMBER.speed,
+            damage: BOMBER.damage, radius: BOMBER.radius, vs: 'towers', big: false,
+          });
+        }
+        this.events.push({ type: 'bomber', y: pos!.y, xs });
+        break;
+      }
+      case 'overclock':
+        this.overclockT = OVERCLOCK.dur;
+        break;
+      case 'deepfreeze':
+        for (const t of this.tanks) {
+          const resist = UNITS[t.kind].slowResist ?? 0;
+          t.freezeT = Math.max(t.freezeT, DEEPFREEZE.dur * (1 - resist));
+        }
+        break;
+      case 'orbital':
+        this.strikes.push({
+          pos: { ...pos! }, t: ORBITAL.delay, damage: ORBITAL.damage, radius: ORBITAL.radius, vs: 'tanks', big: true,
+        });
+        this.events.push({ type: 'orbitalWarn', pos: { ...pos! }, radius: ORBITAL.radius, delay: ORBITAL.delay });
+        break;
+    }
+    this.events.push({ type: 'ability', side, ability: kind, pos });
+    this.events.push({ type: 'sfx', name: `ab_${kind}` });
+    return true;
+  }
+
+  private addCharge(side: Side, amt: number) {
+    this.charge[side] = Math.min(MAX_CHARGE, this.charge[side] + amt);
+  }
+
   // ---------- main loop ----------
-  /** Advance by real elapsed ms at a given speed multiplier; fixed internal steps. */
   tick(elapsedMs: number, speed: number) {
     this.acc += (elapsedMs / 1000) * speed;
-    // clamp to avoid spiral of death after tab switch
     if (this.acc > 0.5) this.acc = 0.5;
     while (this.acc >= DT) {
       this.step(DT);
@@ -120,40 +202,38 @@ export class Sim {
   }
 
   private step(dt: number) {
-    // orphaned sorties (garage sold or destroyed) pack up
-    if (this.sorties.length > 0) {
-      this.sorties = this.sorties.filter((s) => this.towers.some((t) => t.id === s.towerId));
-    }
-
     if (!this.waveActive) {
-      // idle board (build phases): towers track nothing, timers cool
-      for (const t of this.towers) t.recoil = Math.max(0, t.recoil - dt * 4);
+      for (const t of this.towers) {
+        t.recoil = Math.max(0, t.recoil - dt * 4);
+        t.hitFlash = Math.max(0, t.hitFlash - dt * 4);
+      }
       return;
     }
 
-    // spawn (first unit added to the wave rolls out first)
     if (this.waveQueue.length > 0) {
       this.spawnTimer -= dt;
       if (this.spawnTimer <= 0) {
         const entry = this.waveQueue.shift()!;
         const def = UNITS[entry.kind];
-        // gap sized so the follower never overlaps this unit
         const next = this.waveQueue[0];
         if (next) {
           const ndef = UNITS[next.kind];
           const gapPx = def.radius + ndef.radius + 10;
-          const slower = Math.min(def.speed, ndef.speed);
-          this.spawnTimer += Math.min(1.5, Math.max(SPAWN_INTERVAL, gapPx / slower));
+          this.spawnTimer += Math.min(1.5, Math.max(SPAWN_INTERVAL, gapPx / Math.min(def.speed, ndef.speed)));
         }
-        this.tanks.push(this.makeTank(entry.kind, 0, entry.targetTower));
-        this.events.push({ type: 'sfx', name: 'spawn' });
+        this.tanks.push(this.makeTank(entry.kind, 0));
+        this.events.push({ type: 'spawn', kind: entry.kind });
       }
     }
 
+    this.nitroT = Math.max(0, this.nitroT - dt);
+    this.overclockT = Math.max(0, this.overclockT - dt);
+    this.addCharge('def', CHARGE.defPassive * dt);
+    this.addCharge('atk', CHARGE.atkPassive * dt);
+
+    this.stepStrikes(dt);
     this.stepTanks(dt);
     this.stepTowers(dt);
-    this.stepSorties(dt);
-    this.stepMines();
     this.stepProjectiles(dt);
 
     if (this.spawnLater.length > 0) {
@@ -166,35 +246,60 @@ export class Sim {
 
     if (this.waveDone) {
       this.waveActive = false;
+      this.nitroT = 0;
+      this.overclockT = 0;
       this.clearOrdnance();
       this.events.push({ type: 'waveEnd' });
     }
   }
 
-  private makeTank(kind: UnitKind, dist: number, targetTower?: TowerKind): Tank {
+  private makeTank(kind: UnitKind, dist: number): Tank {
     const def = UNITS[kind];
     const p = pointAt(dist);
-    const phase = def.phase;
     return {
       id: id(), kind, hp: def.hp, maxHp: def.hp, dist,
       pos: p.pos, angle: p.angle, turretAngle: p.angle, slow: { mult: 1, t: 0 },
       attackCd: def.attack ? def.attack.cooldown * 0.5 : 0,
       attackCd2: def.attack2 ? def.attack2.cooldown * 0.5 : 0,
       interceptCd: def.intercept ? def.intercept.cooldown * 0.5 : 0,
-      phaseT: phase ? Math.random() * phase.visibleT : 0,
+      phaseT: def.phase ? Math.random() * def.phase.visibleT : 0,
       ghosted: false,
       freezeT: 0,
-      preferredTower: targetTower,
       flash: 0, dead: false, leaked: false,
     };
   }
 
+  private stepStrikes(dt: number) {
+    if (this.strikes.length === 0) return;
+    for (const s of this.strikes) {
+      s.t -= dt;
+      if (s.t > 0) continue;
+      this.events.push({ type: 'strike', pos: { ...s.pos }, radius: s.radius, big: s.big });
+      this.events.push({ type: 'sfx', name: s.big ? 'orbital_hit' : 'bomb' });
+      if (s.vs === 'tanks') {
+        for (const t of this.tanks) {
+          if (t.dead) continue;
+          const d = distance(t.pos, s.pos);
+          if (d <= s.radius + UNITS[t.kind].radius * 0.5) {
+            this.damageTank(t, s.damage * (1 - 0.4 * (d / s.radius)), -1);
+          }
+        }
+      } else {
+        for (const tw of [...this.towers]) {
+          const d = distance(tw.pos, s.pos);
+          if (d <= s.radius + 18) this.hurtTower(tw, s.damage * (1 - 0.4 * Math.min(1, d / s.radius)), tw.pos, 0);
+        }
+      }
+    }
+    this.strikes = this.strikes.filter((s) => s.t > 0);
+  }
+
   private stepTanks(dt: number) {
+    const nitro = this.nitroT > 0 ? NITRO.mult : 1;
     for (const tank of this.tanks) {
       const def = UNITS[tank.kind];
-      tank.flash = Math.max(0, tank.flash - dt * 3);
+      tank.flash = Math.max(0, tank.flash - dt * 4);
 
-      // iced solid: no moving, no shooting — still very shootable
       if (tank.freezeT > 0) {
         tank.freezeT -= dt;
         continue;
@@ -203,62 +308,28 @@ export class Sim {
       if (tank.slow.t > 0) tank.slow.t -= dt;
       else tank.slow.mult = 1;
 
-      // phantom: pulse in and out of reality
       if (def.phase) {
         const cycle = def.phase.visibleT + def.phase.hiddenT;
         tank.phaseT = (tank.phaseT + dt) % cycle;
         tank.ghosted = tank.phaseT >= def.phase.visibleT;
       }
 
-      const speed = def.speed * tank.slow.mult;
+      const speed = def.speed * tank.slow.mult * nitro;
 
       if (def.offroad) {
-        // straight across country, path be damned
         if (tank.offStart === undefined) tank.offStart = distance(tank.pos, BASE_POS);
         const a = Math.atan2(BASE_POS.y - tank.pos.y, BASE_POS.x - tank.pos.x);
         tank.angle = a;
         tank.pos = { x: tank.pos.x + Math.cos(a) * speed * dt, y: tank.pos.y + Math.sin(a) * speed * dt };
         const remaining = distance(tank.pos, BASE_POS);
         tank.dist = PATH_LENGTH * Math.max(0, 1 - remaining / Math.max(1, tank.offStart));
-        if (remaining < 36) {
-          tank.leaked = true;
-          this.events.push({ type: 'leak', damage: def.leakDamage, kind: tank.kind });
-          this.events.push({ type: 'sfx', name: 'leak' });
-          continue;
-        }
+        if (remaining < 36) { this.leak(tank); continue; }
       } else {
         tank.dist += speed * dt;
         const p = pointAt(tank.dist);
         tank.pos = p.pos;
         tank.angle = p.angle;
-        if (tank.dist >= PATH_LENGTH) {
-          tank.leaked = true;
-          this.events.push({ type: 'leak', damage: def.leakDamage, kind: tank.kind });
-          this.events.push({ type: 'sfx', name: 'leak' });
-          continue;
-        }
-      }
-
-      // laser tank: lock one tower and burn it down
-      if (def.lockon) {
-        let target = tank.lockTower !== undefined
-          ? this.towers.find((tw) => tw.id === tank.lockTower)
-          : undefined;
-        if (!target) {
-          let bd = def.lockon.range;
-          for (const tw of this.towers) {
-            const d = distance(tw.pos, tank.pos);
-            if (d < bd) { bd = d; target = tw; }
-          }
-          tank.lockTower = target?.id;
-        }
-        if (target) {
-          tank.turretAngle = Math.atan2(target.pos.y - tank.pos.y, target.pos.x - tank.pos.x);
-          if (distance(target.pos, tank.pos) <= def.lockon.range) {
-            this.hurtTower(target, def.lockon.dps * dt, target.pos, false, false);
-          }
-        }
-        continue;
+        if (tank.dist >= PATH_LENGTH) { this.leak(tank); continue; }
       }
 
       // turret tracks the nearest tower (menacing even on unarmed tanks)
@@ -270,21 +341,15 @@ export class Sim {
       }
       tank.turretAngle = lerpAngle(tank.turretAngle, aim, dt * 6);
 
-      // tank fire vs towers
       if (def.attack) {
         tank.attackCd -= dt;
-        if (tank.attackCd <= 0 && this.fireTankWeapon(tank, def.attack)) {
-          tank.attackCd = def.attack.cooldown;
-        }
+        if (tank.attackCd <= 0 && this.fireTankWeapon(tank, def.attack)) tank.attackCd = def.attack.cooldown;
       }
       if (def.attack2) {
         tank.attackCd2 -= dt;
-        if (tank.attackCd2 <= 0 && this.fireTankWeapon(tank, def.attack2)) {
-          tank.attackCd2 = def.attack2.cooldown;
-        }
+        if (tank.attackCd2 <= 0 && this.fireTankWeapon(tank, def.attack2)) tank.attackCd2 = def.attack2.cooldown;
       }
 
-      // flak/behemoth: shoot defender missiles out of the sky
       if (def.intercept) {
         tank.interceptCd -= dt;
         if (tank.interceptCd <= 0) {
@@ -306,44 +371,46 @@ export class Sim {
       }
     }
 
-    // mechanics: field repairs for nearby allies
+    // aegis field repairs
     for (const m of this.tanks) {
-      const heal = UNITS[m.kind].healAura;
-      if (!heal || m.dead) continue;
+      const aura = UNITS[m.kind].aura;
+      if (!aura || m.dead) continue;
       for (const t of this.tanks) {
         if (t.dead || t.id === m.id || t.hp >= t.maxHp) continue;
-        if (distance(t.pos, m.pos) <= heal.radius) {
-          t.hp = Math.min(t.maxHp, t.hp + heal.hps * dt);
-        }
+        if (distance(t.pos, m.pos) <= aura.radius) t.hp = Math.min(t.maxHp, t.hp + aura.hps * dt);
       }
     }
   }
 
-  /** fire one volley at towers in range; seekers only ever shoot their chosen prey */
+  private leak(tank: Tank) {
+    const def = UNITS[tank.kind];
+    tank.leaked = true;
+    this.addCharge('atk', CHARGE.atkPerLeak * def.leakDamage);
+    this.events.push({ type: 'leak', damage: def.leakDamage, kind: tank.kind });
+    this.events.push({ type: 'sfx', name: 'leak' });
+  }
+
   private fireTankWeapon(tank: Tank, atk: AttackSpec): boolean {
-    let pool = this.towers;
-    if (tank.preferredTower) pool = pool.filter((tw) => tw.kind === tank.preferredTower);
-    const targets = pool.filter((tw) => distance(tw.pos, tank.pos) <= atk.range);
+    const targets = this.towers.filter((tw) => distance(tw.pos, tank.pos) <= atk.range);
     if (targets.length === 0) return false;
     targets.sort((a, b) => distance(a.pos, tank.pos) - distance(b.pos, tank.pos));
-    const big = atk.projectile === 'bigmissile';
-    const isMissile = atk.projectile !== 'bullet';
+    const isMissile = atk.projectile === 'missile';
     for (let v = 0; v < atk.volley; v++) {
       const tw = targets[v % targets.length];
       this.projectiles.push({
         id: id(),
-        kind: big ? 'tankbigmissile' : isMissile ? 'tankmissile' : 'tankbullet',
+        kind: isMissile ? 'tankmissile' : 'tankbullet',
         pos: { ...tank.pos },
-        vel: this.aimVel(tank.pos, tw.pos, big ? 150 : isMissile ? 180 : 420, isMissile ? (v - 1) * 0.5 : 0.06),
-        speed: big ? 200 : isMissile ? 180 : 420,
-        turnRate: big ? 3 : isMissile ? 4.5 : 9,
-        targetTower: tw.id, damage: atk.damage, splash: atk.splash,
+        vel: this.aimVel(tank.pos, tw.pos, isMissile ? 180 : 420, isMissile ? (v - 1) * 0.5 : 0.06),
+        speed: isMissile ? 180 : 420,
+        turnRate: isMissile ? 4.5 : 9,
+        targetTower: tw.id, damage: atk.damage,
         effect: atk.type ? { type: atk.type, duration: atk.duration ?? 1.5 } : undefined,
-        life: big ? 7 : 5, dead: false,
+        life: 5, dead: false,
         wobblePhase: isMissile ? Math.random() * 7 : undefined,
       });
     }
-    this.events.push({ type: 'sfx', name: big ? 'bertha_launch' : isMissile ? 'tanklaunch' : 'tankgun' });
+    this.events.push({ type: 'sfx', name: isMissile ? 'tanklaunch' : 'tankgun' });
     return true;
   }
 
@@ -352,19 +419,17 @@ export class Sim {
     return { x: Math.cos(a) * speed, y: Math.sin(a) * speed };
   }
 
-  /** damage multiplier from shield auras near this tank */
   private shieldMult(tank: Tank): number {
     let m = 1;
     for (const s of this.tanks) {
-      const def = UNITS[s.kind];
-      if (def.aura && !s.dead && s.id !== tank.id && distance(s.pos, tank.pos) <= def.aura.radius) {
-        m = Math.min(m, def.aura.damageMult);
+      const aura = UNITS[s.kind].aura;
+      if (aura && !s.dead && s.id !== tank.id && distance(s.pos, tank.pos) <= aura.radius) {
+        m = Math.min(m, aura.damageMult);
       }
     }
     return m;
   }
 
-  /** damage multiplier from bastion domes covering this tower */
   private towerShieldMult(tw: Tower): number {
     let m = 1;
     for (const b of this.towers) {
@@ -375,23 +440,27 @@ export class Sim {
     return m;
   }
 
-  /** tank fire hitting a tower: bastions soften it, upgrades make a fatter target */
-  private hurtTower(tw: Tower, dmg: number, hitPos: Vec, big: boolean, fx = true) {
-    const vuln = 1 + (tw.level - 1) * TOWER_LEVEL_VULN;
-    tw.hp -= dmg * vuln * this.towerShieldMult(tw);
+  /** tank fire hitting a tower; fxSize 0 = silent (splash neighbors, strikes) */
+  private hurtTower(tw: Tower, dmg: number, hitPos: Vec, fxSize: number) {
+    if (!this.towers.includes(tw)) return;
+    const real = dmg * this.towerShieldMult(tw);
+    tw.hp -= real;
+    tw.hitFlash = 1;
+    this.events.push({ type: 'towerHit', towerId: tw.id });
+    if (real >= 40) this.events.push({ type: 'bigHit', pos: { ...tw.pos }, damage: real, onTower: true });
     if (tw.hp <= 0) {
       this.towers = this.towers.filter((x) => x.id !== tw.id);
-      this.sorties = this.sorties.filter((s) => s.towerId !== tw.id);
-      this.events.push({ type: 'towerDestroyed', pos: { ...tw.pos }, towerId: tw.id });
-      this.events.push({ type: 'explosion', pos: { ...tw.pos }, size: 50 });
+      this.towersLostThisWave += 1;
+      this.addCharge('atk', CHARGE.atkPerTowerKill);
+      this.events.push({
+        type: 'towerDestroyed', pos: { ...tw.pos }, towerId: tw.id, kind: tw.kind,
+        salvage: Math.round(tw.invested * SALVAGE_RATIO),
+      });
+      this.events.push({ type: 'explosion', pos: { ...tw.pos }, size: 56 });
       this.events.push({ type: 'sfx', name: 'towerdown' });
-    } else if (!fx) {
-      // silent (laser burn) — no per-tick explosion spam
-    } else if (big) {
-      this.events.push({ type: 'explosion', pos: { ...hitPos }, size: 22 });
-      this.events.push({ type: 'sfx', name: 'tankhit' });
-    } else {
-      this.events.push({ type: 'explosion', pos: { ...hitPos }, size: 9 });
+    } else if (fxSize > 0) {
+      this.events.push({ type: 'explosion', pos: { ...hitPos }, size: fxSize });
+      if (fxSize >= 16) this.events.push({ type: 'sfx', name: 'tankhit' });
     }
   }
 
@@ -402,130 +471,46 @@ export class Sim {
   private pickTarget(tw: Tower, range: number): Tank | undefined {
     let best: Tank | undefined;
     let bestDist = -1;
-    let bestTaunt: Tank | undefined;
-    let bestTauntDist = -1;
     for (const tank of this.tanks) {
       if (!this.targetable(tank)) continue;
       if (distance(tank.pos, tw.pos) > range) continue;
-      const taunt = UNITS[tank.kind].taunt;
-      if (taunt && tank.dist > bestTauntDist) { bestTaunt = tank; bestTauntDist = tank.dist; }
       if (tank.dist > bestDist) { best = tank; bestDist = tank.dist; }
     }
-    return bestTaunt ?? best;
-  }
-
-  /** beam upkeep for lockon/citadel: hold the victim until it's gone */
-  private laserBurn(tw: Tower, range: number, dps: number, dt: number, beam: 1 | 2) {
-    const cur = beam === 1 ? tw.lockTank : tw.lockTank2;
-    let target = cur !== undefined ? this.tanks.find((t) => t.id === cur && !t.dead) : undefined;
-    if (!target) {
-      const exclude = beam === 1 ? tw.lockTank2 : tw.lockTank;
-      let bd = -1;
-      for (const t of this.tanks) {
-        if (!this.targetable(t) || t.id === exclude) continue;
-        if (distance(t.pos, tw.pos) > range) continue;
-        if (t.dist > bd) { bd = t.dist; target = t; }
-      }
-      if (beam === 1) tw.lockTank = target?.id;
-      else tw.lockTank2 = target?.id;
-    }
-    if (!target) return;
-    if (beam === 1) tw.angle = Math.atan2(target.pos.y - tw.pos.y, target.pos.x - tw.pos.x);
-    if (!target.ghosted && distance(target.pos, tw.pos) <= range) {
-      this.damageTank(target, dps * dt);
-    }
+    return best;
   }
 
   private stepTowers(dt: number) {
+    const oc = this.overclockT > 0 ? OVERCLOCK.mult : 1;
     for (const tw of this.towers) {
-      tw.recoil = Math.max(0, tw.recoil - dt * 4);
+      tw.recoil = Math.max(0, tw.recoil - dt * 5);
+      tw.hitFlash = Math.max(0, tw.hitFlash - dt * 5);
       tw.rechargeT = Math.max(0, tw.rechargeT - dt);
-      if (tw.disableT > 0) { tw.disableT -= dt; continue; } // hexed: lights out
-      if (tw.suppressT > 0) tw.suppressT -= dt;
+      if (tw.disableT > 0) { tw.disableT -= dt; tw.lockTank = undefined; continue; }
 
-      const def = TOWERS[tw.kind];
-      const lvl = def.levels[tw.level - 1];
-      const rate = tw.suppressT > 0 ? 0.4 : 1;
+      const lvl = TOWERS[tw.kind].levels[tw.level - 1];
+      const rate = oc;
 
-      if (tw.kind === 'bastion') continue; // pure support: the dome is passive
-
-      if (tw.kind === 'medic') {
-        // patch up neighbors (not itself — someone has to hold the wrench)
-        const heal = lvl.heal ?? 7;
+      if (tw.kind === 'bastion') {
+        const heal = (lvl.heal ?? 5) * rate;
         for (const other of this.towers) {
-          if (other.id === tw.id || other.hp >= other.maxHp) continue;
-          if (distance(other.pos, tw.pos) <= lvl.range) {
-            other.hp = Math.min(other.maxHp, other.hp + heal * dt);
-          }
+          if (other.hp >= other.maxHp) continue;
+          if (distance(other.pos, tw.pos) <= lvl.range) other.hp = Math.min(other.maxHp, other.hp + heal * dt);
         }
         continue;
       }
 
       if (tw.kind === 'lockon') {
-        this.laserBurn(tw, lvl.range, (lvl.dps ?? 30) * rate, dt, 1);
-        continue;
-      }
-
-      if (tw.kind === 'citadel') {
-        // slow field
-        const pct = lvl.slowPct ?? 0.25;
-        for (const t of this.tanks) {
-          if (t.dead || distance(t.pos, tw.pos) > lvl.range) continue;
-          const resist = UNITS[t.kind].slowResist ?? 0;
-          t.slow.mult = Math.min(t.slow.mult, 1 - pct * (1 - resist));
-          t.slow.t = Math.max(t.slow.t, 0.3);
-        }
-        // twin lasers
-        this.laserBurn(tw, lvl.range, (lvl.dps ?? 25) * rate, dt, 1);
-        this.laserBurn(tw, lvl.range, (lvl.dps ?? 25) * rate, dt, 2);
-        // missile volleys
-        tw.cooldown -= dt * rate;
-        if (tw.cooldown <= 0) {
-          const target = this.pickTarget(tw, lvl.range);
-          if (target) {
-            tw.cooldown = lvl.cooldown;
-            tw.recoil = 1;
-            const volley = lvl.volley ?? 3;
-            for (let i = 0; i < volley; i++) {
-              const a = tw.angle + (i - (volley - 1) / 2) * 0.4;
-              this.projectiles.push({
-                id: id(), kind: 'missile',
-                pos: { x: tw.pos.x + Math.cos(a) * 16, y: tw.pos.y + Math.sin(a) * 16 },
-                vel: { x: Math.cos(a) * 180, y: Math.sin(a) * 180 },
-                speed: 330, turnRate: 6.5, targetTank: target.id,
-                damage: lvl.damage, life: 3.5, dead: false,
-                wobblePhase: Math.random() * 7,
-              });
-            }
-            this.events.push({ type: 'sfx', name: 'swarm' });
-          }
-        }
-        continue;
-      }
-
-      if (tw.kind === 'garage') {
-        // field the motor pool
-        const want = lvl.tanks ?? 1;
-        const mine = this.sorties.filter((s) => s.towerId === tw.id);
-        for (let i = mine.length; i < want; i++) {
-          this.sorties.push({
-            id: id(), towerId: tw.id,
-            pos: { x: tw.pos.x + (i - (want - 1) / 2) * 14, y: tw.pos.y + 6 },
-            angle: -Math.PI / 2, turretAngle: -Math.PI / 2, cooldown: 0.3 * (i + 1),
-          });
-        }
+        this.laserBurn(tw, lvl.range, (lvl.dps ?? 30) * rate, dt);
         continue;
       }
 
       tw.cooldown -= dt * rate;
       if (tw.cooldown > 0) {
-        // keep tracking current target for visual continuity
         const t = this.pickTarget(tw, lvl.range);
         if (t) tw.angle = lerpAngle(tw.angle, Math.atan2(t.pos.y - tw.pos.y, t.pos.x - tw.pos.x), dt * 10);
         continue;
       }
 
-      // hive: launch drones while any are docked and recharged
       if (tw.kind === 'hive') {
         const maxDrones = lvl.drones ?? 3;
         if (tw.dronesOut < maxDrones && tw.rechargeT <= 0) {
@@ -539,7 +524,7 @@ export class Sim {
               id: id(), kind: 'drone',
               pos: { ...tw.pos }, vel: this.aimVel(tw.pos, target.pos, 240),
               speed: 240, turnRate: 8, targetTank: target.id,
-              damage: lvl.damage, life: 30, dead: false,
+              damage: lvl.damage, life: 30, dead: false, src: tw.id,
               stingsLeft: lvl.stings ?? 4, droneState: 'hunt', homeTower: tw.id,
               wobblePhase: Math.random() * 7,
             });
@@ -549,51 +534,9 @@ export class Sim {
         continue;
       }
 
-      // minelayer: keep the road seeded
-      if (tw.kind === 'minelayer') {
-        const cap = lvl.maxMines ?? 3;
-        const own = this.mines.filter((m) => m.towerId === tw.id).length;
-        if (own < cap && this.placeMine(tw, lvl.range, lvl.damage, lvl.splash ?? 55)) {
-          tw.cooldown = lvl.cooldown;
-          tw.recoil = 1;
-          this.events.push({ type: 'sfx', name: 'minelay' });
-        } else {
-          tw.cooldown = 0.4;
-        }
-        continue;
-      }
-
-      // cryo: prefer tanks that aren't already iced
-      if (tw.kind === 'cryo') {
-        let target: Tank | undefined;
-        let bd = -1;
-        for (const t of this.tanks) {
-          if (!this.targetable(t) || t.freezeT > 0.3) continue;
-          if (distance(t.pos, tw.pos) > lvl.range) continue;
-          if (t.dist > bd) { bd = t.dist; target = t; }
-        }
-        if (!target) target = this.pickTarget(tw, lvl.range);
-        if (target) {
-          tw.cooldown = lvl.cooldown;
-          tw.recoil = 1;
-          tw.angle = Math.atan2(target.pos.y - tw.pos.y, target.pos.x - tw.pos.x);
-          this.projectiles.push({
-            id: id(), kind: 'cryoshot',
-            pos: { x: tw.pos.x + Math.cos(tw.angle) * 20, y: tw.pos.y + Math.sin(tw.angle) * 20 },
-            vel: this.aimVel(tw.pos, target.pos, 640),
-            speed: 640, turnRate: 9, targetTank: target.id,
-            damage: 0, freezeDur: lvl.freezeDur ?? 1.2, life: 1.5, dead: false,
-          });
-          this.events.push({ type: 'sfx', name: 'cryo' });
-        }
-        continue;
-      }
-
-      // CIWS: intercept enemy missiles first
       if (tw.kind === 'ciws') {
         const threat = this.projectiles.find(
-          (p) => (p.kind === 'tankmissile' || p.kind === 'tankbigmissile') && !p.dead
-            && distance(p.pos, tw.pos) <= lvl.range,
+          (p) => p.kind === 'tankmissile' && !p.dead && distance(p.pos, tw.pos) <= lvl.range,
         );
         if (threat) {
           tw.cooldown = 1 / (lvl.interceptPerSec ?? 4);
@@ -611,7 +554,6 @@ export class Sim {
       }
 
       if (tw.kind === 'emp') {
-        // pulse if anything in range — an area effect, so even phantoms feel it
         const any = this.tanks.some((t) => !t.dead && distance(t.pos, tw.pos) <= lvl.range);
         if (any) {
           tw.cooldown = lvl.cooldown;
@@ -622,8 +564,9 @@ export class Sim {
             const pct = (lvl.slowPct ?? 0.4) * (1 - resist);
             t.slow.mult = Math.min(t.slow.mult, 1 - pct);
             t.slow.t = Math.max(t.slow.t, lvl.slowDur ?? 1.6);
+            if (lvl.freezeDur) t.freezeT = Math.max(t.freezeT, lvl.freezeDur * (1 - resist));
           }
-          this.events.push({ type: 'pulse', pos: { ...tw.pos }, radius: lvl.range });
+          this.events.push({ type: 'pulse', pos: { ...tw.pos }, radius: lvl.range, freeze: !!lvl.freezeDur });
           this.events.push({ type: 'sfx', name: 'emp' });
         }
         continue;
@@ -638,40 +581,50 @@ export class Sim {
         x: tw.pos.x + Math.cos(tw.angle) * 24,
         y: tw.pos.y + Math.sin(tw.angle) * 24,
       };
-      this.events.push({ type: 'muzzle', pos: muzzle, angle: tw.angle });
+      this.events.push({ type: 'muzzle', pos: muzzle, angle: tw.angle, tower: tw.kind });
 
       switch (tw.kind) {
         case 'gun':
-        case 'ciws': // fallback ground fire
+        case 'ciws':
           this.projectiles.push({
             id: id(), kind: 'bullet', pos: muzzle,
-            vel: this.aimVel(tw.pos, target.pos, 560),
-            speed: 560, turnRate: 7, targetTank: target.id,
-            damage: lvl.damage, life: 1.5, dead: false,
+            vel: this.aimVel(tw.pos, target.pos, 620),
+            speed: 620, turnRate: 7, targetTank: target.id,
+            damage: lvl.damage, life: 1.5, dead: false, src: tw.id,
           });
           this.events.push({ type: 'sfx', name: 'gun' });
           break;
-        case 'railgun':
-          this.projectiles.push({
-            id: id(), kind: 'railshot', pos: muzzle,
-            vel: this.aimVel(tw.pos, target.pos, 900),
-            speed: 900, turnRate: 12, targetTank: target.id,
-            damage: lvl.damage, life: 1.2, dead: false,
+        case 'railgun': {
+          // hypersonic slug: skewers every tank along the line, closest first
+          const len = lvl.range + 30;
+          const ux = Math.cos(tw.angle);
+          const uy = Math.sin(tw.angle);
+          const hits: { t: Tank; along: number }[] = [];
+          for (const tk of this.tanks) {
+            if (!this.targetable(tk)) continue;
+            const rx = tk.pos.x - muzzle.x;
+            const ry = tk.pos.y - muzzle.y;
+            const along = rx * ux + ry * uy;
+            if (along < -10 || along > len) continue;
+            const perp = Math.abs(rx * -uy + ry * ux);
+            if (perp <= 10 + UNITS[tk.kind].radius) hits.push({ t: tk, along });
+          }
+          hits.sort((a, b) => a.along - b.along);
+          const n = Math.min(hits.length, lvl.pierce ?? 3);
+          for (let i = 0; i < n; i++) {
+            const dmg = lvl.damage * (1 - i * 0.12);
+            this.damageTank(hits[i].t, dmg, tw.id);
+            this.events.push({ type: 'bigHit', pos: { ...hits[i].t.pos }, damage: dmg, onTower: false });
+          }
+          const end = n > 0 && n >= (lvl.pierce ?? 3) ? hits[n - 1].along + 18 : len;
+          this.events.push({
+            type: 'rail', from: muzzle,
+            to: { x: muzzle.x + ux * end, y: muzzle.y + uy * end },
           });
           this.events.push({ type: 'sfx', name: 'rail' });
           break;
-        case 'sprayer':
-          this.projectiles.push({
-            id: id(), kind: 'minimissile', pos: muzzle,
-            vel: this.aimVel(tw.pos, target.pos, 240, 0.5),
-            speed: 380, turnRate: 7.5, targetTank: target.id,
-            damage: lvl.damage, life: 2.5, dead: false,
-            wobblePhase: Math.random() * 7,
-          });
-          this.events.push({ type: 'sfx', name: 'spray' });
-          break;
+        }
         case 'arc': {
-          // chain lightning: instant, jumps to nearby targets with falloff
           const chains = lvl.chains ?? 3;
           const chainRange = lvl.chainRange ?? 90;
           const pts: Vec[] = [{ ...tw.pos }];
@@ -681,8 +634,8 @@ export class Sim {
           while (cur && hit.size < chains) {
             hit.add(cur.id);
             pts.push({ ...cur.pos });
-            this.damageTank(cur, dmg);
-            dmg *= 0.75;
+            this.damageTank(cur, dmg, tw.id);
+            dmg *= 0.8;
             let next: Tank | undefined;
             let bd = chainRange;
             for (const t2 of this.tanks) {
@@ -704,8 +657,8 @@ export class Sim {
               id: id(), kind: 'missile',
               pos: { x: tw.pos.x + Math.cos(a) * 14, y: tw.pos.y + Math.sin(a) * 14 },
               vel: { x: Math.cos(a) * 160, y: Math.sin(a) * 160 },
-              speed: 330, turnRate: 6.5, targetTank: target.id,
-              damage: lvl.damage, life: 3.5, dead: false,
+              speed: 340, turnRate: 6.5, targetTank: target.id,
+              damage: lvl.damage, life: 3.5, dead: false, src: tw.id,
               wobblePhase: Math.random() * 7,
             });
           }
@@ -716,8 +669,8 @@ export class Sim {
           this.projectiles.push({
             id: id(), kind: 'bigmissile', pos: { ...tw.pos },
             vel: this.aimVel(tw.pos, target.pos, 60),
-            speed: 230, turnRate: 2.6, targetTank: target.id,
-            damage: lvl.damage, splash: lvl.splash, life: 6, dead: false,
+            speed: 240, turnRate: 2.6, targetTank: target.id,
+            damage: lvl.damage, splash: lvl.splash, life: 6, dead: false, src: tw.id,
             wobblePhase: Math.random() * 7,
           });
           this.events.push({ type: 'sfx', name: 'bertha_launch' });
@@ -726,96 +679,38 @@ export class Sim {
     }
   }
 
-  /** garage tanks: drive off-road at the wave, shoot, fall back when it's quiet */
-  private stepSorties(dt: number) {
-    for (const s of this.sorties) {
-      const garage = this.towers.find((t) => t.id === s.towerId);
-      if (!garage) continue; // pruned next step
-      const lvl = TOWERS.garage.levels[garage.level - 1];
-      s.cooldown = Math.max(0, s.cooldown - dt);
-
-      // furthest-along tank inside the garage's operating radius
-      let target: Tank | undefined;
+  /** death ray upkeep: hold the victim until it's gone */
+  private laserBurn(tw: Tower, range: number, dps: number, dt: number) {
+    let target = tw.lockTank !== undefined ? this.tanks.find((t) => t.id === tw.lockTank && !t.dead) : undefined;
+    if (!target) {
       let bd = -1;
       for (const t of this.tanks) {
         if (!this.targetable(t)) continue;
-        if (distance(t.pos, garage.pos) > lvl.range) continue;
-        if (t.dist > bd) { bd = t.dist; target = t; }
+        if (distance(t.pos, tw.pos) > range) continue;
+        // prefer big things: the ray is boss insurance
+        const score = t.dist + t.maxHp * 0.3;
+        if (score > bd) { bd = score; target = t; }
       }
-
-      if (target) {
-        const d = distance(target.pos, s.pos);
-        const a = Math.atan2(target.pos.y - s.pos.y, target.pos.x - s.pos.x);
-        s.turretAngle = lerpAngle(s.turretAngle, a, dt * 8);
-        if (d > SORTIE_FIRE_RANGE * 0.8) {
-          s.angle = lerpAngle(s.angle, a, dt * 5);
-          s.pos = { x: s.pos.x + Math.cos(s.angle) * SORTIE_SPEED * dt, y: s.pos.y + Math.sin(s.angle) * SORTIE_SPEED * dt };
-        }
-        if (d <= SORTIE_FIRE_RANGE && s.cooldown <= 0 && garage.disableT <= 0) {
-          s.cooldown = lvl.cooldown;
-          this.projectiles.push({
-            id: id(), kind: 'bullet',
-            pos: { ...s.pos }, vel: this.aimVel(s.pos, target.pos, 520),
-            speed: 520, turnRate: 8, targetTank: target.id,
-            damage: lvl.damage, life: 1.5, dead: false,
-          });
-          this.events.push({ type: 'sfx', name: 'gun' });
-        }
-      } else {
-        // roll home and park
-        const d = distance(garage.pos, s.pos);
-        if (d > 10) {
-          const a = Math.atan2(garage.pos.y - s.pos.y, garage.pos.x - s.pos.x);
-          s.angle = lerpAngle(s.angle, a, dt * 5);
-          s.turretAngle = lerpAngle(s.turretAngle, a, dt * 5);
-          s.pos = { x: s.pos.x + Math.cos(s.angle) * SORTIE_SPEED * dt, y: s.pos.y + Math.sin(s.angle) * SORTIE_SPEED * dt };
-        }
-      }
+      tw.lockTank = target?.id;
     }
-  }
-
-  private placeMine(tw: Tower, range: number, damage: number, splash: number): boolean {
-    for (let attempt = 0; attempt < 10; attempt++) {
-      const d = Math.random() * PATH_LENGTH;
-      const p = pointAt(d).pos;
-      if (distance(p, tw.pos) > range) continue;
-      if (this.mines.some((m) => distance(m.pos, p) < 30)) continue;
-      this.mines.push({ id: id(), towerId: tw.id, pos: p, damage, splash });
-      return true;
-    }
-    return false;
-  }
-
-  private stepMines() {
-    for (const mine of [...this.mines]) {
-      const victim = this.tanks.find(
-        (t) => !t.dead && distance(t.pos, mine.pos) < 16 + UNITS[t.kind].radius * 0.4,
-      );
-      if (!victim) continue;
-      this.mines = this.mines.filter((m) => m.id !== mine.id);
-      this.events.push({ type: 'explosion', pos: { ...mine.pos }, size: 34 });
-      this.events.push({ type: 'sfx', name: 'mine' });
-      for (const t of this.tanks) {
-        if (t.dead) continue;
-        const d = distance(t.pos, mine.pos);
-        if (d <= mine.splash) {
-          const falloff = 1 - 0.5 * (d / mine.splash);
-          this.damageTank(t, mine.damage * falloff);
-        }
-      }
+    if (!target) return;
+    tw.angle = Math.atan2(target.pos.y - tw.pos.y, target.pos.x - tw.pos.x);
+    if (!target.ghosted && distance(target.pos, tw.pos) <= range) {
+      this.damageTank(target, dps * dt, tw.id, true);
+    } else if (distance(target.pos, tw.pos) > range) {
+      tw.lockTank = undefined;
     }
   }
 
   private stepDrone(p: Projectile, dt: number) {
     const home = this.towers.find((x) => x.id === p.homeTower);
-    if (!home) { p.dead = true; return; } // hive sold or destroyed: bees disperse
+    if (!home) { p.dead = true; return; }
 
     if (p.stingCd !== undefined && p.stingCd > 0) p.stingCd -= dt;
 
     if (p.droneState === 'hunt') {
       let target = this.tanks.find((x) => x.id === p.targetTank && this.targetable(x));
       if (!target) {
-        // retarget the furthest-along tank inside the hive's patrol leash
         const lvl = TOWERS.hive.levels[home.level - 1];
         const leash = lvl.range + 80;
         let bestDist = -1;
@@ -827,14 +722,13 @@ export class Sim {
         if (target) p.targetTank = target.id;
         else { p.droneState = 'return'; return; }
       }
-      // after a sting, peel away briefly — bees bounce, they don't drill
       const fleeing = p.stingCd !== undefined && p.stingCd > 0;
       const desired = fleeing
         ? Math.atan2(p.pos.y - target.pos.y, p.pos.x - target.pos.x)
         : Math.atan2(target.pos.y - p.pos.y, target.pos.x - p.pos.x);
       this.steer(p, desired, dt, 0.3);
       if (!fleeing && distance(target.pos, p.pos) < 9 + UNITS[target.kind].radius * 0.4) {
-        this.damageTank(target, p.damage);
+        this.damageTank(target, p.damage, p.src ?? -1);
         this.events.push({ type: 'explosion', pos: { ...p.pos }, size: 6 });
         this.events.push({ type: 'sfx', name: 'sting' });
         p.stingCd = 0.45;
@@ -842,7 +736,6 @@ export class Sim {
         if (p.stingsLeft <= 0) p.droneState = 'return';
       }
     } else {
-      // fly home, dock, recharge
       this.steer(p, Math.atan2(home.pos.y - p.pos.y, home.pos.x - p.pos.x), dt, 0.15);
       if (distance(home.pos, p.pos) < 14) {
         p.dead = true;
@@ -871,13 +764,11 @@ export class Sim {
 
       if (p.kind === 'drone') { this.stepDrone(p, dt); continue; }
 
-      // homing steering
       let targetPos: Vec | undefined;
       if (p.targetTank !== undefined) {
         const t = this.tanks.find((x) => x.id === p.targetTank && this.targetable(x));
         if (t) targetPos = t.pos;
-        else if (p.kind === 'missile' || p.kind === 'bigmissile' || p.kind === 'minimissile') {
-          // retarget whoever is closest to the base
+        else if (p.kind === 'missile' || p.kind === 'bigmissile') {
           const nt = this.furthestTank();
           if (nt) { p.targetTank = nt.id; targetPos = nt.pos; }
         }
@@ -893,8 +784,7 @@ export class Sim {
         const desired = Math.atan2(targetPos.y - p.pos.y, targetPos.x - p.pos.x);
         const cur = Math.atan2(p.vel.y, p.vel.x);
         let na = lerpAngle(cur, desired, Math.min(1, p.turnRate * dt));
-        // wobble for small missiles
-        if (p.wobblePhase !== undefined && p.kind !== 'bigmissile' && p.kind !== 'tankbigmissile') {
+        if (p.wobblePhase !== undefined && p.kind !== 'bigmissile') {
           p.wobblePhase += dt * 14;
           na += Math.sin(p.wobblePhase) * 0.12;
         }
@@ -904,7 +794,6 @@ export class Sim {
 
       p.pos = { x: p.pos.x + p.vel.x * dt, y: p.pos.y + p.vel.y * dt };
 
-      // collisions
       if (p.targetProjectile !== undefined) {
         const tp = this.projectiles.find((x) => x.id === p.targetProjectile && !x.dead);
         if (tp && distance(tp.pos, p.pos) < 14) {
@@ -919,26 +808,13 @@ export class Sim {
         const tw = this.towers.find((x) => x.id === p.targetTower);
         if (tw && distance(tw.pos, p.pos) < 20) {
           p.dead = true;
-          if (p.effect?.type === 'suppress') {
-            tw.suppressT = Math.max(tw.suppressT, p.effect.duration);
-          } else if (p.effect?.type === 'disable') {
+          if (p.effect?.type === 'disable') {
             tw.disableT = Math.max(tw.disableT, p.effect.duration);
+            tw.lockTank = undefined;
             this.events.push({ type: 'sfx', name: 'hex' });
-          }
-          if (p.splash) {
-            // lobber shell: the whole block feels it
-            this.events.push({ type: 'shockwave', pos: { ...p.pos }, radius: p.splash });
-            this.events.push({ type: 'explosion', pos: { ...p.pos }, size: 40 });
-            this.events.push({ type: 'sfx', name: 'bertha_hit' });
-            for (const t2 of [...this.towers]) {
-              const d = distance(t2.pos, p.pos);
-              if (d <= p.splash) {
-                const falloff = 1 - 0.5 * (d / p.splash);
-                this.hurtTower(t2, p.damage * falloff, t2.pos, false, t2.id === tw.id);
-              }
-            }
+            this.events.push({ type: 'explosion', pos: { ...p.pos }, size: 12 });
           } else {
-            this.hurtTower(tw, p.damage, p.pos, p.kind === 'tankmissile');
+            this.hurtTower(tw, p.damage, p.pos, p.kind === 'tankmissile' ? 18 : 8);
           }
         }
         continue;
@@ -949,31 +825,24 @@ export class Sim {
         const hitR = p.kind === 'bigmissile' ? 18 : 12;
         if (t && distance(t.pos, p.pos) < hitR + UNITS[t.kind].radius * 0.5) {
           p.dead = true;
-          if (p.freezeDur) {
-            t.freezeT = Math.max(t.freezeT, p.freezeDur);
-            this.events.push({ type: 'pulse', pos: { ...t.pos }, radius: 26 });
-            this.events.push({ type: 'sfx', name: 'freeze' });
-            continue;
-          }
           if (p.splash) {
             this.events.push({ type: 'shockwave', pos: { ...p.pos }, radius: p.splash });
-            this.events.push({ type: 'explosion', pos: { ...p.pos }, size: 46 });
+            this.events.push({ type: 'explosion', pos: { ...p.pos }, size: 50 });
+            this.events.push({ type: 'bigHit', pos: { ...p.pos }, damage: p.damage, onTower: false });
             this.events.push({ type: 'sfx', name: 'bertha_hit' });
             for (const t2 of this.tanks) {
-              if (t2.dead) continue; // splash hits even ghosted phantoms
+              if (t2.dead) continue;
               const d = distance(t2.pos, p.pos);
-              if (d <= p.splash) {
-                const falloff = 1 - 0.5 * (d / p.splash);
-                this.damageTank(t2, p.damage * falloff);
-              }
+              if (d <= p.splash) this.damageTank(t2, p.damage * (1 - 0.5 * (d / p.splash)), p.src ?? -1);
             }
           } else {
-            this.damageTank(t, p.damage);
+            this.damageTank(t, p.damage, p.src ?? -1);
             this.events.push({
               type: 'explosion', pos: { ...p.pos },
-              size: p.kind === 'missile' ? 14 : p.kind === 'minimissile' ? 9 : p.kind === 'railshot' ? 20 : 8,
+              size: p.kind === 'missile' ? 14 : 7,
             });
             if (p.kind === 'missile') this.events.push({ type: 'sfx', name: 'missile_hit' });
+            else this.events.push({ type: 'sfx', name: 'hit' });
           }
         }
       }
@@ -990,41 +859,45 @@ export class Sim {
     return best;
   }
 
-  private damageTank(tank: Tank, dmg: number) {
-    tank.hp -= dmg * this.shieldMult(tank);
-    tank.flash = 0.2;
-    if (tank.hp <= 0 && !tank.dead) {
+  private damageTank(tank: Tank, dmg: number, src: number, silent = false) {
+    if (tank.dead) return;
+    const real = dmg * this.shieldMult(tank);
+    tank.hp -= real;
+    if (!silent || tank.flash <= 0) tank.flash = 1;
+    if (src >= 0) {
+      this.dmgByTower.set(src, (this.dmgByTower.get(src) ?? 0) + Math.min(real, real + tank.hp));
+      this.lastHitBy.set(tank.id, src);
+    }
+    if (tank.hp <= 0) {
       tank.dead = true;
       const def = UNITS[tank.kind];
+      const killer = this.lastHitBy.get(tank.id);
+      if (killer !== undefined) this.killsByTower.set(killer, (this.killsByTower.get(killer) ?? 0) + 1);
+      this.addCharge('def', def.bounty * CHARGE.defPerBounty);
+      this.addCharge('atk', def.bounty * CHARGE.atkPerLoss);
 
-      // boomer: take the neighborhood with it
       if (def.deathBlast) {
         const blast = def.deathBlast;
         this.events.push({ type: 'shockwave', pos: { ...tank.pos }, radius: blast.radius });
         this.events.push({ type: 'sfx', name: 'boomer' });
         for (const tw of [...this.towers]) {
           const d = distance(tw.pos, tank.pos);
-          if (d <= blast.radius) {
-            const falloff = 1 - 0.5 * (d / blast.radius);
-            this.hurtTower(tw, blast.damage * falloff, tw.pos, true);
-          }
+          if (d <= blast.radius) this.hurtTower(tw, blast.damage * (1 - 0.5 * (d / blast.radius)), tw.pos, 0);
         }
       }
 
-      // splitter: the grudge lives on
       if (def.splitInto) {
         for (let i = 0; i < def.splitInto.count; i++) {
           const d = Math.max(0, tank.dist - 4 - i * 14);
-          this.spawnLater.push(this.makeTank(def.splitInto.kind, d));
+          const m = this.makeTank(def.splitInto.kind, d);
+          if (def.offroad || tank.dist <= 0) m.pos = { ...tank.pos };
+          this.spawnLater.push(m);
         }
       }
 
-      this.events.push({ type: 'kill', pos: { ...tank.pos }, bounty: def.bounty, kind: tank.kind });
-      this.events.push({
-        type: 'explosion', pos: { ...tank.pos },
-        size: def.radius * 2.2,
-      });
-      this.events.push({ type: 'sfx', name: def.tonnage >= 6 ? 'bigdeath' : 'death' });
+      this.events.push({ type: 'kill', pos: { ...tank.pos }, bounty: def.bounty, kind: tank.kind, angle: tank.turretAngle });
+      this.events.push({ type: 'explosion', pos: { ...tank.pos }, size: def.radius * 2.2 });
+      this.events.push({ type: 'sfx', name: def.boss ? 'bigdeath' : 'death' });
     }
   }
 
@@ -1035,7 +908,7 @@ export class Sim {
   }
 }
 
-function lerpAngle(a: number, b: number, t: number): number {
+export function lerpAngle(a: number, b: number, t: number): number {
   let d = b - a;
   while (d > Math.PI) d -= Math.PI * 2;
   while (d < -Math.PI) d += Math.PI * 2;

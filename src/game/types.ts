@@ -2,73 +2,58 @@ export type Vec = { x: number; y: number };
 
 export type UnitKind =
   | 'scout'
-  | 'gunship'
   | 'brawler'
-  | 'hunter'
-  | 'sniper'
   | 'heavy'
+  | 'hunter'
   | 'boomer'
-  | 'decoy'
-  | 'shield'
   | 'splitter'
   | 'mite'
-  | 'flak'
+  | 'shield'
   | 'phantom'
-  | 'offroad'
-  | 'seeker'
-  | 'laser'
   | 'disabler'
-  | 'mortar'
-  | 'lobber'
-  | 'mechanic'
+  | 'offroad'
   | 'juggernaut'
-  | 'goliath'
-  | 'behemoth'
-  | 'leviathan';
+  | 'behemoth';
 
 export type TowerKind =
-  | 'gun' | 'swarm' | 'arc' | 'railgun' | 'emp' | 'bertha' | 'hive' | 'ciws' | 'bastion' | 'medic'
-  | 'lockon' | 'garage' | 'cryo' | 'sprayer' | 'minelayer' | 'citadel';
+  | 'gun' | 'swarm' | 'arc' | 'railgun' | 'hive' | 'emp' | 'lockon' | 'bertha' | 'ciws' | 'bastion';
+
+export type Side = 'atk' | 'def';
+export type AbilityKind = 'nitro' | 'blackout' | 'carpet' | 'overclock' | 'deepfreeze' | 'orbital';
+export type GameMode = 'pvp' | 'soloDef' | 'soloAtk';
 
 export interface AttackSpec {
-  type?: 'suppress' | 'disable';
+  type?: 'disable';
   damage: number;
   range: number;
   cooldown: number; // s
-  duration?: number; // s of suppress/disable on tower
+  duration?: number; // s of disable on tower
   volley: number; // shots per volley
-  projectile: 'bullet' | 'missile' | 'bigmissile'; // bullets can't be intercepted by CIWS
-  splash?: number; // big missiles: also hit neighboring towers
+  projectile: 'bullet' | 'missile'; // bullets can't be intercepted by CIWS
 }
 
 export interface UnitDef {
   kind: UnitKind;
   name: string;
   cost: number;
-  tonnage: number;
   hp: number;
   speed: number; // px/s along path
   leakDamage: number;
   bounty: number;
-  unlockRound: number;
   radius: number;
   desc: string;
-  // tower-attacking behavior: every armed tank deals real damage
+  tag: string; // one-word role shown on the card
+  boss?: 'mini' | 'big';
   attack?: AttackSpec;
   attack2?: AttackSpec; // behemoth: second weapon system
-  lockon?: { range: number; dps: number }; // laser tank: one tower until it's gone
-  aura?: { radius: number; damageMult: number }; // shield tank
-  taunt?: boolean; // decoy
+  aura?: { radius: number; damageMult: number; hps: number }; // aegis: shield + field repairs
   slowResist?: number; // 0..1
   deathBlast?: { radius: number; damage: number }; // boomer: hurts towers when killed
   splitInto?: { kind: UnitKind; count: number }; // splitter
-  healAura?: { radius: number; hps: number }; // mechanic
-  intercept?: { range: number; cooldown: number }; // flak/behemoth: downs defender missiles
+  intercept?: { range: number; cooldown: number }; // behemoth: downs defender missiles
   phase?: { visibleT: number; hiddenT: number }; // phantom: pulses untargetable
   offroad?: boolean; // ignores the path, drives straight for the base
-  pickTower?: boolean; // seeker: attacker chooses a tower type when drafting
   hidden?: boolean; // spawn-only units (mites) — not purchasable
-  maxPerWave?: number; // cap per wave (flak)
 }
 
 export interface TowerLevel {
@@ -77,21 +62,20 @@ export interface TowerLevel {
   range: number;
   damage: number;
   cooldown: number; // s between shots/volleys
-  splash?: number; // splash radius
-  volley?: number; // missiles per volley (swarm/citadel)
-  slowPct?: number; // emp/citadel
+  splash?: number;
+  volley?: number; // missiles per volley (swarm)
+  slowPct?: number; // emp
   slowDur?: number;
+  freezeDur?: number; // emp L2+: pulse also flash-freezes
   interceptPerSec?: number; // ciws
   shieldMult?: number; // bastion: damage multiplier for towers in range
-  heal?: number; // medic: hp/s restored to nearby towers
-  drones?: number; // hive: max drones aloft
-  stings?: number; // hive: stings per drone before recharge
-  chains?: number; // arc: max targets per zap
-  chainRange?: number; // arc: max jump distance
-  dps?: number; // lockon/citadel: laser damage per second (per beam)
-  tanks?: number; // garage: sortie tanks fielded
-  freezeDur?: number; // cryo: seconds a hit tank is iced
-  maxMines?: number; // minelayer: live mines at once
+  heal?: number; // bastion: hp/s restored to nearby towers
+  drones?: number; // hive
+  stings?: number; // hive
+  chains?: number; // arc
+  chainRange?: number; // arc
+  dps?: number; // lockon
+  pierce?: number; // railgun: tanks skewered per shot
 }
 
 export interface TowerDef {
@@ -99,15 +83,22 @@ export interface TowerDef {
   name: string;
   short: string;
   desc: string;
+  tag: string;
   levels: TowerLevel[]; // length 3
-  projectile: 'bullet' | 'missile' | 'bigmissile' | 'pulse' | 'beam' | 'railshot' | 'drone' | 'zap' | 'aura' | 'laser' | 'sortie' | 'cryoshot' | 'minimissile' | 'mine';
-  maxCount?: number; // cap on simultaneous builds (ciws)
+}
+
+export interface AbilityDef {
+  kind: AbilityKind;
+  side: Side;
+  name: string;
+  desc: string;
+  pips: number;
+  targeted?: boolean;
 }
 
 // ---- wave drafting ----
 export interface WaveEntry {
   kind: UnitKind;
-  targetTower?: TowerKind; // seeker: the tower type it hunts
 }
 
 // ---- live entities (sim) ----
@@ -123,14 +114,12 @@ export interface Tank {
   turretAngle: number;
   slow: { mult: number; t: number };
   attackCd: number;
-  attackCd2: number; // behemoth second weapon
-  interceptCd: number; // flak/behemoth
-  phaseT: number; // phantom: position in the visible/hidden cycle
-  ghosted: boolean; // phantom: currently untargetable
-  freezeT: number; // cryo: fully iced — no moving, no shooting
-  lockTower?: number; // laser tank's chosen victim
-  preferredTower?: TowerKind; // seeker
-  offStart?: number; // offroad: straight-line distance to base at spawn
+  attackCd2: number;
+  interceptCd: number;
+  phaseT: number;
+  ghosted: boolean;
+  freezeT: number;
+  offStart?: number;
   flash: number; // damage flash timer
   dead: boolean;
   leaked: boolean;
@@ -146,47 +135,24 @@ export interface Tower {
   pos: Vec;
   cooldown: number;
   angle: number;
-  suppressT: number; // fire-rate debuff timer
-  disableT: number; // hexer: knocked offline
+  disableT: number; // hexed / blacked out
   recoil: number;
   invested: number; // bricks spent (for sell)
-  dronesOut: number; // hive
-  rechargeT: number; // hive: delay before relaunching a returned drone
-  lockTank?: number; // lockon/citadel beam target
-  lockTank2?: number; // citadel's second beam
-}
-
-/** garage sortie tank: defender armor that roams off-road */
-export interface Sortie {
-  id: number;
-  towerId: number;
-  pos: Vec;
-  angle: number;
-  turretAngle: number;
-  cooldown: number;
-}
-
-export interface Mine {
-  id: number;
-  towerId: number;
-  pos: Vec;
-  damage: number;
-  splash: number;
+  dronesOut: number;
+  rechargeT: number;
+  lockTank?: number;
+  hitFlash: number;
 }
 
 export type ProjectileKind =
   | 'bullet'
-  | 'missile' // small homing, from swarm tower
-  | 'minimissile' // hornet nest: tiny and constant
-  | 'bigmissile' // bertha
-  | 'railshot'
-  | 'cryoshot' // freeze ray bolt
-  | 'tankmissile' // creep -> tower (damage + suppress/disable), interceptable
-  | 'tankbigmissile' // lobber -> tower, splash, interceptable
-  | 'tankbullet' // creep -> tower (damage only), NOT interceptable
-  | 'interceptor' // ciws -> tank missiles
-  | 'tankinterceptor' // flak -> defender missile
-  | 'drone'; // hive bee: stings repeatedly, then flies home to recharge
+  | 'missile'
+  | 'bigmissile'
+  | 'tankmissile'
+  | 'tankbullet'
+  | 'interceptor'
+  | 'tankinterceptor'
+  | 'drone';
 
 export interface Projectile {
   id: number;
@@ -194,34 +160,50 @@ export interface Projectile {
   pos: Vec;
   vel: Vec;
   speed: number;
-  turnRate: number; // rad/s for homing
+  turnRate: number;
   targetTank?: number;
   targetTower?: number;
   targetProjectile?: number;
   damage: number;
   splash?: number;
-  effect?: { type: 'suppress' | 'disable'; duration: number };
-  freezeDur?: number; // cryoshot
-  life: number; // failsafe seconds
+  effect?: { type: 'disable'; duration: number };
+  src?: number; // tower id that fired it
+  life: number;
   dead: boolean;
   wobblePhase?: number;
-  // drone state
   stingsLeft?: number;
   droneState?: 'hunt' | 'return';
   homeTower?: number;
-  stingCd?: number; // brief pull-away after each sting
+  stingCd?: number;
+}
+
+export interface Strike {
+  pos: Vec;
+  t: number; // seconds until impact
+  damage: number;
+  radius: number;
+  vs: 'tanks' | 'towers';
+  big: boolean;
 }
 
 export type SimEvent =
   | { type: 'explosion'; pos: Vec; size: number }
   | { type: 'shockwave'; pos: Vec; radius: number }
-  | { type: 'muzzle'; pos: Vec; angle: number }
+  | { type: 'muzzle'; pos: Vec; angle: number; tower: TowerKind }
   | { type: 'intercept'; pos: Vec }
-  | { type: 'kill'; pos: Vec; bounty: number; kind: UnitKind }
+  | { type: 'kill'; pos: Vec; bounty: number; kind: UnitKind; angle: number }
   | { type: 'leak'; damage: number; kind: UnitKind }
-  | { type: 'pulse'; pos: Vec; radius: number }
+  | { type: 'pulse'; pos: Vec; radius: number; freeze: boolean }
   | { type: 'zap'; points: Vec[] }
-  | { type: 'towerDestroyed'; pos: Vec; towerId: number }
+  | { type: 'rail'; from: Vec; to: Vec }
+  | { type: 'bigHit'; pos: Vec; damage: number; onTower: boolean }
+  | { type: 'towerHit'; towerId: number }
+  | { type: 'towerDestroyed'; pos: Vec; towerId: number; kind: TowerKind; salvage: number }
+  | { type: 'spawn'; kind: UnitKind }
+  | { type: 'ability'; side: Side; ability: AbilityKind; pos?: Vec }
+  | { type: 'bomber'; y: number; xs: number[] }
+  | { type: 'orbitalWarn'; pos: Vec; radius: number; delay: number }
+  | { type: 'strike'; pos: Vec; radius: number; big: boolean }
   | { type: 'waveEnd' }
   | { type: 'sfx'; name: string };
 
@@ -232,6 +214,7 @@ export type Phase =
   | 'handoffToAttacker'
   | 'waveBuild'
   | 'handoffToCombat'
+  | 'countdown'
   | 'combat'
   | 'summary'
   | 'gameOver';

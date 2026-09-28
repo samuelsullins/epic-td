@@ -126,13 +126,13 @@ export class Sketcher {
   }
 
   /** dashed circle, single pass; deterministic enough for per-frame redraws */
-  dashedCircle(g: Graphics, cx: number, cy: number, r: number, s: Stroke, dash = 12, gap = 9) {
+  dashedCircle(g: Graphics, cx: number, cy: number, r: number, s: Stroke, dash = 12, gap = 9, phase = 0) {
     const circ = Math.PI * 2 * r;
     const n = Math.max(6, Math.floor(circ / (dash + gap)));
     const dashA = (dash / circ) * Math.PI * 2;
     const stepA = (Math.PI * 2) / n;
     for (let i = 0; i < n; i++) {
-      const a = i * stepA;
+      const a = i * stepA + phase;
       const segs = Math.max(2, Math.round((dashA * r) / 10));
       for (let k = 0; k <= segs; k++) {
         const aa = a + (k / segs) * dashA;
