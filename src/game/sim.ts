@@ -1,7 +1,8 @@
 import {
-  ABILITIES, BASE_POS, SALVAGE_RATIO, BLACKOUT, BOMBER, CHARGE, DEEPFREEZE, MAX_CHARGE, NITRO, ORBITAL, OVERCLOCK, PIP,
-  SLOTS, SPAWN_INTERVAL, TOWERS, UNITS, WAVE_START_CHARGE,
+  ABILITIES, SALVAGE_RATIO, BLACKOUT, BOMBER, CHARGE, DEEPFREEZE, MAX_CHARGE, NITRO, ORBITAL, OVERCLOCK, PIP,
+  SPAWN_INTERVAL, TOWERS, UNITS, WAVE_START_CHARGE,
 } from './config';
+import { MAP } from './map';
 import { PATH_LENGTH, distance, pointAt } from './path';
 import type {
   AbilityKind, AttackSpec, Projectile, Side, SimEvent, Strike, Tank, Tower, TowerKind, UnitKind, Vec, WaveEntry,
@@ -61,7 +62,7 @@ export class Sim {
     if (this.towerAt(slot)) return null;
     const def = TOWERS[kind];
     const t: Tower = {
-      id: id(), kind, level: 1, slot, pos: { ...SLOTS[slot] },
+      id: id(), kind, level: 1, slot, pos: { ...MAP.slots[slot] },
       hp: def.levels[0].hp, maxHp: def.levels[0].hp,
       cooldown: 0.4, angle: -Math.PI / 2, disableT: 0, recoil: 0,
       invested: def.levels[0].cost,
@@ -113,7 +114,7 @@ export class Sim {
     this.nitroT = 0;
     this.overclockT = 0;
     this.strikes = [];
-    this.charge = { atk: WAVE_START_CHARGE, def: WAVE_START_CHARGE };
+    this.charge = { ...WAVE_START_CHARGE };
     this.dmgByTower.clear();
     this.killsByTower.clear();
     this.lastHitBy.clear();
@@ -317,11 +318,11 @@ export class Sim {
       const speed = def.speed * tank.slow.mult * nitro;
 
       if (def.offroad) {
-        if (tank.offStart === undefined) tank.offStart = distance(tank.pos, BASE_POS);
-        const a = Math.atan2(BASE_POS.y - tank.pos.y, BASE_POS.x - tank.pos.x);
+        if (tank.offStart === undefined) tank.offStart = distance(tank.pos, MAP.base);
+        const a = Math.atan2(MAP.base.y - tank.pos.y, MAP.base.x - tank.pos.x);
         tank.angle = a;
         tank.pos = { x: tank.pos.x + Math.cos(a) * speed * dt, y: tank.pos.y + Math.sin(a) * speed * dt };
-        const remaining = distance(tank.pos, BASE_POS);
+        const remaining = distance(tank.pos, MAP.base);
         tank.dist = PATH_LENGTH * Math.max(0, 1 - remaining / Math.max(1, tank.offStart));
         if (remaining < 36) { this.leak(tank); continue; }
       } else {
@@ -330,6 +331,25 @@ export class Sim {
         tank.pos = p.pos;
         tank.angle = p.angle;
         if (tank.dist >= PATH_LENGTH) { this.leak(tank); continue; }
+      }
+
+      // optic: lock one tower and burn it down
+      if (def.lockon) {
+        let target = tank.lockTower !== undefined ? this.towers.find((tw) => tw.id === tank.lockTower) : undefined;
+        if (!target) {
+          let bd = def.lockon.range;
+          for (const tw of this.towers) {
+            const d = distance(tw.pos, tank.pos);
+            if (d < bd) { bd = d; target = tw; }
+          }
+          tank.lockTower = target?.id;
+        }
+        if (target) {
+          tank.turretAngle = Math.atan2(target.pos.y - tank.pos.y, target.pos.x - tank.pos.x);
+          if (distance(target.pos, tank.pos) <= def.lockon.range) this.hurtTower(target, def.lockon.dps * dt, target.pos, 0, true);
+          else tank.lockTower = undefined;
+        }
+        continue;
       }
 
       // turret tracks the nearest tower (menacing even on unarmed tanks)
@@ -394,23 +414,24 @@ export class Sim {
     const targets = this.towers.filter((tw) => distance(tw.pos, tank.pos) <= atk.range);
     if (targets.length === 0) return false;
     targets.sort((a, b) => distance(a.pos, tank.pos) - distance(b.pos, tank.pos));
-    const isMissile = atk.projectile === 'missile';
+    const big = atk.projectile === 'bigmissile';
+    const isMissile = atk.projectile !== 'bullet';
     for (let v = 0; v < atk.volley; v++) {
       const tw = targets[v % targets.length];
       this.projectiles.push({
         id: id(),
-        kind: isMissile ? 'tankmissile' : 'tankbullet',
+        kind: big ? 'tankbigmissile' : isMissile ? 'tankmissile' : 'tankbullet',
         pos: { ...tank.pos },
-        vel: this.aimVel(tank.pos, tw.pos, isMissile ? 180 : 420, isMissile ? (v - 1) * 0.5 : 0.06),
-        speed: isMissile ? 180 : 420,
-        turnRate: isMissile ? 4.5 : 9,
-        targetTower: tw.id, damage: atk.damage,
+        vel: this.aimVel(tank.pos, tw.pos, big ? 150 : isMissile ? 180 : 420, isMissile ? (v - 1) * 0.5 : 0.06),
+        speed: big ? 210 : isMissile ? 180 : 420,
+        turnRate: big ? 3 : isMissile ? 4.5 : 9,
+        targetTower: tw.id, damage: atk.damage, splash: atk.splash,
         effect: atk.type ? { type: atk.type, duration: atk.duration ?? 1.5 } : undefined,
-        life: 5, dead: false,
+        life: big ? 7 : 5, dead: false,
         wobblePhase: isMissile ? Math.random() * 7 : undefined,
       });
     }
-    this.events.push({ type: 'sfx', name: isMissile ? 'tanklaunch' : 'tankgun' });
+    this.events.push({ type: 'sfx', name: big ? 'bertha_launch' : isMissile ? 'tanklaunch' : 'tankgun' });
     return true;
   }
 
@@ -441,12 +462,12 @@ export class Sim {
   }
 
   /** tank fire hitting a tower; fxSize 0 = silent (splash neighbors, strikes) */
-  private hurtTower(tw: Tower, dmg: number, hitPos: Vec, fxSize: number) {
+  private hurtTower(tw: Tower, dmg: number, hitPos: Vec, fxSize: number, silent = false) {
     if (!this.towers.includes(tw)) return;
     const real = dmg * this.towerShieldMult(tw);
     tw.hp -= real;
-    tw.hitFlash = 1;
-    this.events.push({ type: 'towerHit', towerId: tw.id });
+    if (!silent || tw.hitFlash <= 0) tw.hitFlash = 1;
+    if (!silent) this.events.push({ type: 'towerHit', towerId: tw.id });
     if (real >= 40) this.events.push({ type: 'bigHit', pos: { ...tw.pos }, damage: real, onTower: true });
     if (tw.hp <= 0) {
       this.towers = this.towers.filter((x) => x.id !== tw.id);
@@ -471,12 +492,15 @@ export class Sim {
   private pickTarget(tw: Tower, range: number): Tank | undefined {
     let best: Tank | undefined;
     let bestDist = -1;
+    let bait: Tank | undefined;
+    let baitDist = -1;
     for (const tank of this.tanks) {
       if (!this.targetable(tank)) continue;
       if (distance(tank.pos, tw.pos) > range) continue;
+      if (UNITS[tank.kind].taunt && tank.dist > baitDist) { bait = tank; baitDist = tank.dist; }
       if (tank.dist > bestDist) { best = tank; bestDist = tank.dist; }
     }
-    return best;
+    return bait ?? best;
   }
 
   private stepTowers(dt: number) {
@@ -536,7 +560,7 @@ export class Sim {
 
       if (tw.kind === 'ciws') {
         const threat = this.projectiles.find(
-          (p) => p.kind === 'tankmissile' && !p.dead && distance(p.pos, tw.pos) <= lvl.range,
+          (p) => (p.kind === 'tankmissile' || p.kind === 'tankbigmissile') && !p.dead && distance(p.pos, tw.pos) <= lvl.range,
         );
         if (threat) {
           tw.cooldown = 1 / (lvl.interceptPerSec ?? 4);
@@ -688,7 +712,7 @@ export class Sim {
         if (!this.targetable(t)) continue;
         if (distance(t.pos, tw.pos) > range) continue;
         // prefer big things: the ray is boss insurance
-        const score = t.dist + t.maxHp * 0.3;
+        const score = t.dist + t.maxHp * 0.3 + (UNITS[t.kind].taunt ? 1e6 : 0);
         if (score > bd) { bd = score; target = t; }
       }
       tw.lockTank = target?.id;
@@ -813,6 +837,14 @@ export class Sim {
             tw.lockTank = undefined;
             this.events.push({ type: 'sfx', name: 'hex' });
             this.events.push({ type: 'explosion', pos: { ...p.pos }, size: 12 });
+          } else if (p.splash) {
+            this.events.push({ type: 'shockwave', pos: { ...p.pos }, radius: p.splash });
+            this.events.push({ type: 'explosion', pos: { ...p.pos }, size: 40 });
+            this.events.push({ type: 'sfx', name: 'bertha_hit' });
+            for (const t2 of [...this.towers]) {
+              const d = distance(t2.pos, p.pos);
+              if (d <= p.splash) this.hurtTower(t2, p.damage * (1 - 0.5 * (d / p.splash)), t2.pos, 0);
+            }
           } else {
             this.hurtTower(tw, p.damage, p.pos, p.kind === 'tankmissile' ? 18 : 8);
           }

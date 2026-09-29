@@ -1,13 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
 import {
-  ArrowRightLeft, FastForward, Heart, Music, Pause, Play, Shield, Swords, Volume2, VolumeX,
+  ArrowRightLeft, FastForward, Heart, Music, Pause, Play, Volume2, VolumeX,
 } from 'lucide-react';
 import {
   ABILITIES, ATK_ABILITIES, DEF_ABILITIES, MAX_CHARGE, PIP, ROUNDS, START_LIVES,
 } from '../game/config';
 import { isMusicOn, isMuted, setMusicOn, setMuted } from '../game/audio';
 import { humanSides, useGame } from '../state/store';
-import type { AbilityKind, Side } from '../game/types';
+import type { AbilityKind, Phase, Side } from '../game/types';
 import { GameCanvas } from './GameCanvas';
 import { Overlays } from './Overlays';
 import { BoardPopup } from './Popups';
@@ -25,7 +25,7 @@ export function App() {
         <BannerLayer />
         <ArmedHint />
       </div>
-      <BottomPanel />
+      <Dock />
       <BoardPopup />
       <Overlays />
     </div>
@@ -51,7 +51,7 @@ function useHotkeys() {
         1: ['atk', 'nitro'], 2: ['atk', 'blackout'], 3: ['atk', 'carpet'],
         8: ['def', 'overclock'], 9: ['def', 'deepfreeze'], 0: ['def', 'orbital'],
       };
-      // solo players get their powers on 1/2/3 too
+      // a solo defender gets their powers on 1/2/3 too
       if (sides.length === 1 && sides[0] === 'def') {
         map[1] = ['def', 'overclock']; map[2] = ['def', 'deepfreeze']; map[3] = ['def', 'orbital'];
       }
@@ -63,7 +63,7 @@ function useHotkeys() {
   }, []);
 }
 
-/** tweened number: counts toward the target so money feels like money */
+/** tweened number so money visibly counts up */
 function useTween(target: number, ms = 350): number {
   const [val, setVal] = useState(target);
   const from = useRef(target);
@@ -82,6 +82,16 @@ function useTween(target: number, ms = 350): number {
     return () => cancelAnimationFrame(raf);
   }, [target, ms]);
   return val;
+}
+
+function phaseLabel(phase: Phase, mode: string): { text: string; side: Side | 'both' } | null {
+  switch (phase) {
+    case 'defendBuild': return { text: 'DEFENDER · BUILD', side: 'def' };
+    case 'waveBuild': return { text: 'ATTACKER · DRAFT', side: 'atk' };
+    case 'countdown':
+    case 'combat': return { text: 'WAVE', side: mode === 'pvp' ? 'both' : mode === 'soloDef' ? 'def' : 'atk' };
+    default: return null;
+  }
 }
 
 function Hud() {
@@ -104,57 +114,52 @@ function Hud() {
     prevBricks.current = defBricks;
   }, [defBricks]);
 
-  const showBoard = phase !== 'title' && phase !== 'gameOver';
-  if (!showBoard) return <div className="hud hud-empty" />;
+  if (phase === 'title' || phase === 'gameOver') return <div className="hud" />;
 
   const combat = phase === 'combat';
-  const role: Side | 'both' = (combat || phase === 'countdown') && mode === 'pvp'
-    ? 'both'
-    : mode === 'soloAtk' || phase === 'waveBuild' || phase === 'handoffToAttacker' ? 'atk' : 'def';
-  // the defender's purse is private: hidden from attackers
+  // the defender's bricks are private: hidden while the attacker drafts, and in Solo: Attack
   const showBricks = mode !== 'soloAtk' && phase !== 'waveBuild';
+  const label = phaseLabel(phase, mode);
 
   return (
     <div className="hud">
-      <div className="pill stat"><span>RND</span><b>{round}/{ROUNDS}</b></div>
-      <div className={`pill stat lives${lives <= 5 ? ' danger' : ''}`}>
-        <Heart size={15} strokeWidth={2.5} fill="currentColor" />
-        <b key={lives} className={lives < START_LIVES ? 'lives-flash' : ''}>{lives}</b>
+      <div className="hud-left">
+        <div className="stat"><span>ROUND</span><b>{round}<i>/{ROUNDS}</i></b></div>
+        <div className={`stat lives${lives <= 5 ? ' danger' : ''}`}>
+          <Heart size={15} strokeWidth={2.5} fill="currentColor" />
+          <b key={lives} className={lives < START_LIVES ? 'lives-flash' : ''}>{lives}</b>
+        </div>
+        {showBricks && (
+          <div id="hud-bricks" key={`b${bump}`} className={`stat bricks${bump ? ' bump' : ''}`}>
+            <Brick size={14} /><b>{shownBricks}</b>
+          </div>
+        )}
       </div>
-      {showBricks && (
-        <div id="hud-bricks" key={`b${bump}`} className={`pill stat bricks${bump ? ' bump' : ''}`}>
-          <Brick size={14} /><b>{shownBricks}</b>
-        </div>
-      )}
-      {role === 'both' ? (
-        <div className="pill stat role-vs"><Swords size={15} strokeWidth={2.5} /><b>VS</b><Shield size={15} strokeWidth={2.5} /></div>
-      ) : (
-        <div className={`pill stat ${role === 'atk' ? 'role-att' : 'role-def'}`}>
-          {role === 'atk' ? <Swords size={15} strokeWidth={2.5} /> : <Shield size={15} strokeWidth={2.5} />}
-          <b>{role === 'atk' ? 'ATTACKER' : 'DEFENDER'}{mode !== 'pvp' && (humanSides(mode).includes(role) ? ' · YOU' : ' · CPU')}</b>
-        </div>
-      )}
-      <div className="spacer" />
-      {combat && (
-        <>
-          <button className={`neu iconbtn${paused ? ' active' : ''}`} onClick={() => setPaused(!paused)} title="Pause (space)">
-            {paused ? <Play size={18} strokeWidth={2.5} /> : <Pause size={18} strokeWidth={2.5} />}
-          </button>
-          <button
-            className={`neu iconbtn speed${speed > 1 ? ' active' : ''}`}
-            onClick={() => setSpeed(speed === 1 ? 2 : speed === 2 ? 3 : 1)}
-            title="Game speed"
-          >
-            <FastForward size={16} strokeWidth={2.5} /><small>{speed}x</small>
-          </button>
-        </>
-      )}
-      <button className={`neu iconbtn${music ? '' : ' off'}`} onClick={() => { setMusicOn(!music); setMu(!music); }} title="Music">
-        <Music size={17} strokeWidth={2.5} />
-      </button>
-      <button className="neu iconbtn" onClick={() => { setMuted(!muted); setM(!muted); }} title="Sound">
-        {muted ? <VolumeX size={18} strokeWidth={2.5} /> : <Volume2 size={18} strokeWidth={2.5} />}
-      </button>
+      <div className="hud-mid">
+        {label && <div className={`phase-tag side-${label.side}`}>{label.text}</div>}
+      </div>
+      <div className="hud-right">
+        {combat && (
+          <>
+            <button className={`neu iconbtn${paused ? ' active' : ''}`} onClick={() => setPaused(!paused)} title="Pause (Space)">
+              {paused ? <Play size={17} strokeWidth={2.5} /> : <Pause size={17} strokeWidth={2.5} />}
+            </button>
+            <button
+              className={`neu iconbtn speed${speed > 1 ? ' active' : ''}`}
+              onClick={() => setSpeed(speed === 1 ? 2 : speed === 2 ? 3 : 1)}
+              title="Game speed"
+            >
+              <FastForward size={15} strokeWidth={2.5} /><small>{speed}×</small>
+            </button>
+          </>
+        )}
+        <button className={`neu iconbtn${music ? '' : ' off'}`} onClick={() => { setMusicOn(!music); setMu(!music); }} title="Music">
+          <Music size={16} strokeWidth={2.5} />
+        </button>
+        <button className="neu iconbtn" onClick={() => { setMuted(!muted); setM(!muted); }} title="Sound">
+          {muted ? <VolumeX size={17} strokeWidth={2.5} /> : <Volume2 size={17} strokeWidth={2.5} />}
+        </button>
+      </div>
     </div>
   );
 }
@@ -187,33 +192,35 @@ function ArmedHint() {
   return (
     <div className={`armed-hint side-${armed.side}`}>
       <AbilityIcon kind={armed.kind} size={16} />
-      TAP THE BOARD: {ab.name}
+      {ab.name}: tap a target
       <button className="neu" onClick={cancel}>CANCEL</button>
     </div>
   );
 }
 
-function BottomPanel() {
+/** fixed-height dock: the board never resizes between phases */
+function Dock() {
   const phase = useGame((s) => s.phase);
-  if (phase === 'waveBuild') return <WaveBuilder />;
-  if (phase === 'defendBuild') return <DefenderBar />;
-  if (phase === 'combat') return <CombatBar />;
-  return <div className="bottom bottom-empty" />;
+  let body: JSX.Element | null = null;
+  if (phase === 'waveBuild') body = <WaveBuilder />;
+  else if (phase === 'defendBuild') body = <DefenderBar />;
+  else if (phase === 'combat') body = <CombatBar />;
+  return <div className="dock">{body}</div>;
 }
 
 function DefenderBar() {
   const defenderReady = useGame((s) => s.defenderReady);
   const mode = useGame((s) => s.mode);
   return (
-    <div className="bottom">
+    <div className="dock-row def-bar">
       <div className="def-tip">
-        <b>BUILD PHASE</b>
-        <span>Tap an empty pad to build. Tap a tower to upgrade, repair, or sell.</span>
+        <b>BUILD</b>
+        <span>Tap an empty pad to build. Tap a tower to upgrade, repair or sell. You can also build during the wave.</span>
       </div>
       <button className="neu launch-btn def" onClick={defenderReady}>
         {mode === 'pvp'
-          ? <><ArrowRightLeft size={20} strokeWidth={2.5} /> READY — PASS DEVICE</>
-          : <><Play size={20} strokeWidth={2.5} /> BRING IT ON</>}
+          ? <><ArrowRightLeft size={19} strokeWidth={2.5} /> DONE · PASS DEVICE</>
+          : <><Play size={19} strokeWidth={2.5} /> START WAVE</>}
       </button>
     </div>
   );
@@ -225,10 +232,13 @@ function CombatBar() {
   const combo = useGame((s) => s.combo);
   const down = Math.max(0, waveSize - tanksRemaining);
   return (
-    <div className="bottom combat-bar">
+    <div className="dock-row combat-bar">
       <PowerPanel side="atk" />
       <div className="wave-progress">
-        <span className="label">WAVE: {down} / {waveSize} DOWN{combo >= 3 ? <em className="combo-tag" key={combo}> · x{combo} STREAK</em> : null}</span>
+        <div className="label">
+          <span>{down} / {waveSize} destroyed</span>
+          {combo >= 3 && <em className="combo-tag" key={combo}>×{combo} streak</em>}
+        </div>
         <div className="bar">
           <div className="fill" style={{ width: `${waveSize ? (down / waveSize) * 100 : 0}%` }} />
         </div>
@@ -250,11 +260,11 @@ function PowerPanel({ side }: { side: Side }) {
   return (
     <div className={`power side-${side}${human ? '' : ' cpu'}`}>
       <div className="power-head">
-        <span>{side === 'atk' ? 'ATTACKER' : 'DEFENDER'}{human ? '' : ' (CPU)'}</span>
+        <span>{side === 'atk' ? 'ATTACKER' : 'DEFENDER'}{human ? '' : ' · CPU'}</span>
         <div className="pips">
           {Array.from({ length: MAX_CHARGE / PIP }, (_, i) => (
             <div key={i} className={`pip${pips >= i + 1 ? ' full' : ''}`}>
-              <div className="pip-fill" style={{ height: `${Math.max(0, Math.min(1, pips - i)) * 100}%` }} />
+              <div className="pip-fill" style={{ width: `${Math.max(0, Math.min(1, pips - i)) * 100}%` }} />
             </div>
           ))}
         </div>
@@ -269,12 +279,11 @@ function PowerPanel({ side }: { side: Side }) {
               className={`neu power-btn${ready ? ' ready' : ''}${armed?.kind === k ? ' armed' : ''}`}
               disabled={!human || !ready}
               onClick={() => useAbility(side, k)}
-              title={`${ab.desc} [${keys[i]}]`}
+              title={`${ab.name}: ${ab.desc}${human ? ` [${keys[i]}]` : ''}`}
             >
-              <AbilityIcon kind={k} size={18} />
+              <span className="pb-top"><AbilityIcon kind={k} size={16} />{human && <kbd>{keys[i]}</kbd>}</span>
               <span className="nm">{ab.name}</span>
-              <span className="cost">{'●'.repeat(ab.pips)}</span>
-              {human && <kbd>{keys[i]}</kbd>}
+              <span className="cost">{Array.from({ length: ab.pips }, (_, j) => <i key={j} />)}</span>
             </button>
           );
         })}

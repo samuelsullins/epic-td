@@ -13,7 +13,10 @@ export type UnitKind =
   | 'disabler'
   | 'offroad'
   | 'juggernaut'
-  | 'behemoth';
+  | 'behemoth'
+  | 'decoy'
+  | 'laser'
+  | 'lobber';
 
 export type TowerKind =
   | 'gun' | 'swarm' | 'arc' | 'railgun' | 'hive' | 'emp' | 'lockon' | 'bertha' | 'ciws' | 'bastion';
@@ -29,7 +32,8 @@ export interface AttackSpec {
   cooldown: number; // s
   duration?: number; // s of disable on tower
   volley: number; // shots per volley
-  projectile: 'bullet' | 'missile'; // bullets can't be intercepted by CIWS
+  projectile: 'bullet' | 'missile' | 'bigmissile'; // bullets can't be intercepted by CIWS
+  splash?: number; // big missiles: also hit neighboring towers
 }
 
 export interface UnitDef {
@@ -54,6 +58,8 @@ export interface UnitDef {
   phase?: { visibleT: number; hiddenT: number }; // phantom: pulses untargetable
   offroad?: boolean; // ignores the path, drives straight for the base
   hidden?: boolean; // spawn-only units (mites) — not purchasable
+  taunt?: boolean; // decoy: towers must shoot it first
+  lockon?: { range: number; dps: number }; // optic: burns one tower until it's gone
 }
 
 export interface TowerLevel {
@@ -120,6 +126,7 @@ export interface Tank {
   ghosted: boolean;
   freezeT: number;
   offStart?: number;
+  lockTower?: number; // optic's victim
   flash: number; // damage flash timer
   dead: boolean;
   leaked: boolean;
@@ -149,6 +156,7 @@ export type ProjectileKind =
   | 'missile'
   | 'bigmissile'
   | 'tankmissile'
+  | 'tankbigmissile'
   | 'tankbullet'
   | 'interceptor'
   | 'tankinterceptor'

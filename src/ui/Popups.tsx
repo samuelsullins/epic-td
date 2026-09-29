@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { ChevronsUp, Coins, Star, Wrench } from 'lucide-react';
-import { SELL_RATIO, SLOTS, TOWERS, TOWER_ORDER } from '../game/config';
+import { SELL_RATIO, TOWERS, TOWER_ORDER } from '../game/config';
+import { MAP } from '../game/map';
 import { renderer, repairCost, sim, useGame } from '../state/store';
 import type { TowerKind, TowerLevel } from '../game/types';
 import { Brick, TowerIcon } from './icons';
@@ -44,7 +45,7 @@ export function BoardPopup() {
 
   if (!selection) return null;
 
-  const slotPos = SLOTS[selection.slot];
+  const slotPos = MAP.slots[selection.slot];
   const screen = renderer.worldToScreen(slotPos);
   const W = selection.kind === 'slot' ? Math.min(window.innerWidth - 16, 468) : 330;
   const H = selection.kind === 'slot' ? 250 : 190;

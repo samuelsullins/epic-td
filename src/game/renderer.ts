@@ -2,8 +2,9 @@ import {
   Application, Container, Graphics, Sprite, Text, Texture,
 } from 'pixi.js';
 import {
-  ACCENT, BASE_POS, BOMBER, PATH_POINTS, PATH_WIDTH, SLOTS, SLOT_SIZE, TOWERS, UNITS, WORLD_H, WORLD_W,
+  ACCENT, BOMBER, PATH_WIDTH, SLOT_SIZE, TOWERS, UNITS, WORLD_H, WORLD_W,
 } from './config';
+import { MAP } from './map';
 import { pointAt, PATH_LENGTH } from './path';
 import { sketcher, type Sketcher, type Stroke } from './sketch';
 import type { Sim } from './sim';
@@ -158,7 +159,7 @@ export class Renderer {
       const pos = { x: p.x, y: p.y };
       let bestSlot = -1;
       let bestD = Infinity;
-      SLOTS.forEach((s, i) => {
+      MAP.slots.forEach((s, i) => {
         const d = Math.hypot(s.x - p.x, s.y - p.y);
         if (d < SLOT_SIZE * 0.75 && d < bestD) { bestD = d; bestSlot = i; }
       });
@@ -248,27 +249,40 @@ export class Renderer {
   }
 
   // ---------------- static board ----------------
+  private boardVersion = -1;
+
+  /** redraw the board if the map changed (new match, title reroll) */
+  rebuildBoard() {
+    if (!this.mounted || this.boardVersion === MAP.version) return;
+    this.boardVersion = MAP.version;
+    for (const c of this.boardLayer.removeChildren()) {
+      if (c !== this.heart && c !== this.heartCracks) c.destroy();
+    }
+    this.buildBoard();
+  }
+
   private buildBoard() {
+    this.boardVersion = MAP.version;
     const b = new Graphics();
-    const sk = sketcher('board');
+    const sk = sketcher(`board_${MAP.seed}`);
 
     for (let x = 0; x <= WORLD_W; x += 64) { b.moveTo(x, 0); b.lineTo(x, WORLD_H); }
     for (let y = 0; y <= WORLD_H; y += 64) { b.moveTo(0, y); b.lineTo(WORLD_W, y); }
     b.stroke({ width: 1, color: GRID, alpha: 0.22 });
 
-    this.drawDoodles(b, sketcher('doodles'));
+    this.drawDoodles(b, sketcher(`doodles_${MAP.seed}`));
 
-    // road bed with a pencil-shaded shoulder
-    b.moveTo(PATH_POINTS[0].x, PATH_POINTS[0].y);
-    for (let i = 1; i < PATH_POINTS.length; i++) b.lineTo(PATH_POINTS[i].x, PATH_POINTS[i].y);
+    const path = MAP.path;
+    b.moveTo(path[0].x, path[0].y);
+    for (let i = 1; i < path.length; i++) b.lineTo(path[i].x, path[i].y);
     b.stroke({ width: PATH_WIDTH + 14, color: 0xe7e4d8, alpha: 0.6, cap: 'round', join: 'round' });
-    b.moveTo(PATH_POINTS[0].x, PATH_POINTS[0].y);
-    for (let i = 1; i < PATH_POINTS.length; i++) b.lineTo(PATH_POINTS[i].x, PATH_POINTS[i].y);
+    b.moveTo(path[0].x, path[0].y);
+    for (let i = 1; i < path.length; i++) b.lineTo(path[i].x, path[i].y);
     b.stroke({ width: PATH_WIDTH, color: 0xeceae2, alpha: 1, cap: 'round', join: 'round' });
 
-    for (let i = 0; i < PATH_POINTS.length - 1; i++) {
-      const a = PATH_POINTS[i];
-      const c = PATH_POINTS[i + 1];
+    for (let i = 0; i < path.length - 1; i++) {
+      const a = path[i];
+      const c = path[i + 1];
       const dx = c.x - a.x;
       const dy = c.y - a.y;
       const len = Math.hypot(dx, dy) || 1;
@@ -276,7 +290,6 @@ export class Renderer {
       const py = (dx / len) * (PATH_WIDTH / 2);
       sk.line(b, a.x + px, a.y + py, c.x + px, c.y + py, { color: INK, width: 2.5, jitter: 1.6, overshoot: 5 });
       sk.line(b, a.x - px, a.y - py, c.x - px, c.y - py, { color: INK, width: 2.5, jitter: 1.6, overshoot: 5 });
-      // dashed center line
       dashedLine(b, sk, a.x, a.y, c.x, c.y, { color: INK_LIGHT, width: 1.4, alpha: 0.35, jitter: 0.5 }, 9, 14);
     }
 
@@ -290,79 +303,51 @@ export class Renderer {
       sk.line(b, tip.x, tip.y, pos.x + Math.cos(a2) * s, pos.y + Math.sin(a2) * s, { color: RED, width: 3, alpha: 0.4, jitter: 0.8, overshoot: 1, passes: 1 });
     }
 
-    for (const s of SLOTS) {
+    for (const s of MAP.slots) {
       const h = SLOT_SIZE / 2;
       dashedRect(b, sk, s.x - h, s.y - h, SLOT_SIZE, SLOT_SIZE, { color: INK_LIGHT, width: 2, alpha: 0.75, jitter: 1 });
       sk.line(b, s.x - 7, s.y, s.x + 7, s.y, { color: BLUE, width: 2.5, alpha: 0.45, jitter: 0.6, overshoot: 1, passes: 1 });
       sk.line(b, s.x, s.y - 7, s.x, s.y + 7, { color: BLUE, width: 2.5, alpha: 0.45, jitter: 0.6, overshoot: 1, passes: 1 });
     }
 
-    const bp = BASE_POS;
+    const bp = MAP.base;
     b.roundRect(bp.x - 58, bp.y - 58, 116, 116, 10).fill({ color: PAPER });
     sk.rect(b, bp.x - 58, bp.y - 58, 116, 116, { color: INK, width: 3, jitter: 1.8, overshoot: 6 });
     sk.rect(b, bp.x - 42, bp.y - 42, 84, 84, { color: INK_LIGHT, width: 2, jitter: 1.4, overshoot: 3 });
-
-    // start gate: a scrawled "ENEMY" label with an arrow
     this.boardLayer.addChild(b);
-    const lbl = new Text({ text: 'THEY COME\nFROM HERE →', style: { fontFamily: FONT, fontSize: 13, fontWeight: '700', fill: RED_DARK, align: 'left', lineHeight: 15 } });
-    lbl.alpha = 0.55;
-    lbl.rotation = -0.06;
-    lbl.position.set(14, 108);
-    this.boardLayer.addChild(lbl);
-    const hq = new Text({ text: 'PROTECT THIS ↓', style: { fontFamily: FONT, fontSize: 13, fontWeight: '700', fill: INK, align: 'center' } });
-    hq.alpha = 0.5;
-    hq.anchor.set(0.5);
-    hq.rotation = 0.04;
-    hq.position.set(bp.x - 12, bp.y - 76);
-    this.boardLayer.addChild(hq);
 
-    this.heart = new Sprite(this.heartTexture());
-    this.heart.anchor.set(0.5);
+    if (!this.heart) {
+      this.heart = new Sprite(this.heartTexture());
+      this.heart.anchor.set(0.5);
+    }
     this.heart.position.set(bp.x, bp.y);
-    this.heart.width = 64;
-    this.heart.height = 64;
-    this.boardLayer.addChild(this.heart);
     this.heartCracks.position.set(bp.x, bp.y);
-    this.boardLayer.addChild(this.heartCracks);
+    this.boardLayer.addChild(this.heart, this.heartCracks);
   }
 
-  /** margin doodles: pine trees, bushes, rocks, a sun — pure charm, never in the way */
   private drawDoodles(g: Graphics, sk: Sketcher) {
     const soft: Stroke = { color: INK, width: 1.8, alpha: 0.28, jitter: 0.9, passes: 1, overshoot: 1 };
-    const pine = (x: number, y: number, s: number) => {
-      sk.poly(g, [x, y - 22 * s, x + 11 * s, y, x - 11 * s, y], true, { ...soft, color: GREEN, alpha: 0.38 });
-      sk.poly(g, [x, y - 30 * s, x + 8 * s, y - 14 * s, x - 8 * s, y - 14 * s], true, { ...soft, color: GREEN, alpha: 0.38 });
-      sk.line(g, x, y, x, y + 7 * s, soft);
-    };
-    const bush = (x: number, y: number, r: number) => {
-      sk.circle(g, x, y, r, { ...soft, color: GREEN, alpha: 0.32 });
-      sk.circle(g, x + r * 0.9, y + 2, r * 0.75, { ...soft, color: GREEN, alpha: 0.32 });
-    };
-    const rock = (x: number, y: number, s: number) => {
-      sk.poly(g, [x - 10 * s, y + 4 * s, x - 6 * s, y - 5 * s, x + 4 * s, y - 7 * s, x + 11 * s, y + 3 * s], true, soft);
-      g.poly([x - 10 * s, y + 4 * s, x - 6 * s, y - 5 * s, x + 4 * s, y - 7 * s, x + 11 * s, y + 3 * s]).fill({ color: INK, alpha: 0.05 });
-    };
-    // top middle clearing
-    pine(372, 96, 1); pine(404, 110, 0.8); pine(432, 90, 1.1); bush(395, 140, 8);
-    // far top-right: a sun
-    sk.circle(g, 1182, 70, 22, { ...soft, color: GOLD, alpha: 0.6, width: 2.4 });
-    for (let i = 0; i < 9; i++) {
-      const a = (i / 9) * Math.PI * 2;
-      sk.line(g, 1182 + Math.cos(a) * 30, 70 + Math.sin(a) * 30, 1182 + Math.cos(a) * 40, 70 + Math.sin(a) * 40, { ...soft, color: GOLD, alpha: 0.6, width: 2.2 });
-    }
-    // right edge
-    pine(1210, 300, 0.9); pine(1238, 320, 0.7); rock(1200, 410, 1);
-    // left edge
-    pine(60, 480, 1); bush(96, 520, 9); rock(40, 560, 0.9);
-    // bottom
-    pine(78, 720, 1.1); pine(112, 745, 0.8); bush(440, 720, 10); rock(470, 760, 1.1);
-    pine(752, 760, 0.9); bush(785, 770, 7);
-    // mid
-    rock(740, 330, 0.8); bush(1110, 170, 8); rock(1150, 440, 0.7);
-    // a little star cluster on the top-left run
-    for (const [sx, sy] of [[270, 60], [300, 40], [240, 36]]) {
-      sk.line(g, sx - 5, sy, sx + 5, sy, { ...soft, alpha: 0.3 });
-      sk.line(g, sx, sy - 5, sx, sy + 5, { ...soft, alpha: 0.3 });
+    for (const d of MAP.decor) {
+      const { x, y, s } = d;
+      if (d.kind === 'pine') {
+        sk.poly(g, [x, y - 22 * s, x + 11 * s, y, x - 11 * s, y], true, { ...soft, color: GREEN, alpha: 0.38 });
+        sk.poly(g, [x, y - 30 * s, x + 8 * s, y - 14 * s, x - 8 * s, y - 14 * s], true, { ...soft, color: GREEN, alpha: 0.38 });
+        sk.line(g, x, y, x, y + 7 * s, soft);
+      } else if (d.kind === 'bush') {
+        const r = 9 * s;
+        sk.circle(g, x, y, r, { ...soft, color: GREEN, alpha: 0.32 });
+        sk.circle(g, x + r * 0.9, y + 2, r * 0.75, { ...soft, color: GREEN, alpha: 0.32 });
+      } else if (d.kind === 'rock') {
+        const pts = [x - 10 * s, y + 4 * s, x - 6 * s, y - 5 * s, x + 4 * s, y - 7 * s, x + 11 * s, y + 3 * s];
+        sk.poly(g, pts, true, soft);
+        g.poly(pts).fill({ color: INK, alpha: 0.05 });
+      } else {
+        sk.circle(g, x, y, 22, { ...soft, color: GOLD, alpha: 0.6, width: 2.4 });
+        for (let i = 0; i < 9; i++) {
+          const a = (i / 9) * Math.PI * 2;
+          sk.line(g, x + Math.cos(a) * 30, y + Math.sin(a) * 30, x + Math.cos(a) * 40, y + Math.sin(a) * 40, { ...soft, color: GOLD, alpha: 0.6, width: 2.2 });
+        }
+      }
     }
   }
 
@@ -622,6 +607,22 @@ export class Renderer {
           g.roundRect(-r * 1.02, r * 0.2, r * 0.55, r * 0.4, 3).fill({ color: INK, alpha: 0.9 });
           sk.circle(g, 0, 0, r * 0.3, { color: 0xf4c7c3, width: 3, jitter: 0.8 });
           break;
+        case 'decoy':
+          g.roundRect(-r * 0.9, -r * 0.68, r * 1.8, r * 1.36, r * 0.4).fill({ color: RED, alpha: 0.35 });
+          dashedRect(g, sk, -r * 0.9, -r * 0.68, r * 1.8, r * 1.36, { color: RED_DARK, width: 2, jitter: 0.8 });
+          sk.circle(g, 0, 0, r * 0.55, { color: RED_DARK, width: 2.4, jitter: 0.8 });
+          g.circle(0, 0, r * 0.22).fill({ color: RED_DARK });
+          break;
+        case 'laser':
+          g.roundRect(-r * 0.95, -r * 0.7, r * 1.9, r * 1.4, r * 0.3).fill(body);
+          sk.rect(g, -r * 0.95, -r * 0.7, r * 1.9, r * 1.4, line);
+          g.circle(-r * 0.4, 0, r * 0.3).fill({ color: GOLD });
+          break;
+        case 'lobber':
+          g.roundRect(-r, -r * 0.75, r * 2, r * 1.5, r * 0.3).fill(body);
+          sk.rect(g, -r, -r * 0.75, r * 2, r * 1.5, { ...line, width: 2.6 });
+          g.circle(-r * 0.35, 0, r * 0.42).fill({ color: RED_DARK });
+          break;
         case 'shield':
           g.poly(hexPts(r * 0.95)).fill(body);
           sk.poly(g, hexPts(r * 0.95), true, line);
@@ -697,6 +698,19 @@ export class Renderer {
         case 'shield':
           g.circle(0, 0, r * 0.28).fill(cap);
           g.roundRect(0, -2, r * 1.1, 4, 2).fill(barrel);
+          break;
+        case 'decoy':
+          g.circle(0, 0, r * 0.2).fill(cap);
+          break;
+        case 'laser':
+          g.roundRect(0, -2.4, r * 1.2, 4.8, 2.4).fill(barrel);
+          g.circle(r * 1.2, 0, r * 0.34).fill({ color: GOLD });
+          sk.circle(g, r * 1.2, 0, r * 0.34, { color: INK, width: 1.6, jitter: 0.4, passes: 1 });
+          break;
+        case 'lobber':
+          g.circle(0, 0, r * 0.5).fill(barrel);
+          g.roundRect(0, -5.5, r * 1.1, 11, 5).fill(barrel);
+          g.circle(0, 0, r * 0.3).fill(cap);
           break;
       }
     });
@@ -846,6 +860,13 @@ export class Renderer {
           g.poly([16, -6, 25, 0, 16, 6]).fill({ color: INK });
           g.poly([-16, -6, -24, -11, -16, 0]).fill({ color: BLUE_DARK });
           g.poly([-16, 6, -24, 11, -16, 0]).fill({ color: BLUE_DARK });
+          g.roundRect(-8, -6, 4, 12, 2).fill({ color: PAPER, alpha: 0.8 });
+          break;
+        case 'tankbigmissile':
+          g.roundRect(-16, -6, 32, 12, 6).fill({ color: RED });
+          g.poly([16, -6, 25, 0, 16, 6]).fill({ color: INK });
+          g.poly([-16, -6, -24, -11, -16, 0]).fill({ color: RED_DARK });
+          g.poly([-16, 6, -24, 11, -16, 0]).fill({ color: RED_DARK });
           g.roundRect(-8, -6, 4, 12, 2).fill({ color: PAPER, alpha: 0.8 });
           break;
         case 'interceptor':
@@ -1296,28 +1317,28 @@ export class Renderer {
 
   private leakFlash(damage: number) {
     this.addTrauma(0.35 + damage * 0.08);
-    this.punch(0.02, BASE_POS);
+    this.punch(0.02, MAP.base);
     this.heartKick = 1;
     this.screenFlash(ACCENT, 0.18);
     this.livesLost += damage;
     this.drawHeartCracks();
     const g = new Graphics();
     g.circle(0, 0, 74).fill({ color: ACCENT, alpha: 0.55 });
-    g.position.set(BASE_POS.x, BASE_POS.y);
+    g.position.set(MAP.base.x, MAP.base.y);
     this.addFx(g, 0.55, (fx) => {
       fx.obj.alpha = 1 - fx.age / fx.life;
       fx.obj.scale.set(1 + (fx.age / fx.life) * 0.5);
     });
-    this.ringFx(BASE_POS, 60, 140, 0.6, ACCENT, 5, 0.9);
+    this.ringFx(MAP.base, 60, 140, 0.6, ACCENT, 5, 0.9);
     const t = this.text(`-${damage}`, 30, ACCENT, INK, 5);
-    t.position.set(BASE_POS.x - 40, BASE_POS.y - 50);
+    t.position.set(MAP.base.x - 40, MAP.base.y - 50);
     this.addFx(t, 0.9, (fx, dt) => {
       const k = fx.age / fx.life;
       fx.obj.scale.set(k < 0.15 ? easeOutBack(k / 0.15) * 1.2 : 1.2);
       fx.obj.y -= 30 * dt;
       fx.obj.alpha = 1 - k * k;
     }, this.textLayer, true);
-    this.debris(BASE_POS, 5, [RED, RED_DARK], 160, 0.8);
+    this.debris(MAP.base, 5, [RED, RED_DARK], 160, 0.8);
   }
 
   private drawHeartCracks() {
@@ -1340,7 +1361,7 @@ export class Renderer {
 
   baseDestroyed() {
     this.addTrauma(1);
-    this.punch(0.08, BASE_POS);
+    this.punch(0.08, MAP.base);
     this.screenFlash(0xffffff, 0.7);
     for (let i = 0; i < 10; i++) {
       const delay = i * 0.14;
@@ -1348,16 +1369,16 @@ export class Renderer {
       this.addFx(new Container(), delay + 0.01, (fx) => {
         if (!fired && fx.age >= delay) {
           fired = true;
-          this.explosion({ x: BASE_POS.x + (Math.random() - 0.5) * 110, y: BASE_POS.y + (Math.random() - 0.5) * 110 }, 40 + Math.random() * 40);
+          this.explosion({ x: MAP.base.x + (Math.random() - 0.5) * 110, y: MAP.base.y + (Math.random() - 0.5) * 110 }, 40 + Math.random() * 40);
           this.addTrauma(0.3);
         }
       });
     }
-    this.shockwave(BASE_POS, 200);
-    this.debris(BASE_POS, 24, [RED, RED_DARK, INK, PAPER], 380, 1.8);
+    this.shockwave(MAP.base, 200);
+    this.debris(MAP.base, 24, [RED, RED_DARK, INK, PAPER], 380, 1.8);
     this.heart.visible = false;
     this.heartCracks.clear();
-    this.boomText(BASE_POS, 2, 'KA-BOOM!');
+    this.boomText(MAP.base, 2, 'KA-BOOM!');
   }
 
   // ---------- abilities ----------
@@ -1483,6 +1504,7 @@ export class Renderer {
   // ---------------- per-frame sync ----------------
   private update(realDt: number) {
     const sim = this.sim;
+    if (this.boardVersion !== MAP.version) this.rebuildBoard();
     const dt = realDt * this.timeScale;
     this.clock += dt;
 
@@ -1690,6 +1712,15 @@ export class Renderer {
       if (Math.random() < 0.4 * this.timeScale) this.sparks(t.pos, 1, GOLD, 180);
     }
 
+    for (const tank of sim.tanks) {
+      const lock = UNITS[tank.kind].lockon;
+      if (!lock || tank.freezeT > 0 || tank.lockTower === undefined || tank.ghosted) continue;
+      const tw = sim.towers.find((x) => x.id === tank.lockTower);
+      if (!tw || Math.hypot(tw.pos.x - tank.pos.x, tw.pos.y - tank.pos.y) > lock.range) continue;
+      this.beam(tank.pos, tw.pos, 1, RED);
+      if (Math.random() < 0.3 * this.timeScale) this.sparks(tw.pos, 1, FIRE, 160);
+    }
+
     // status overlay
     this.statusG.clear();
     for (const tank of sim.tanks) {
@@ -1735,7 +1766,7 @@ export class Renderer {
       }
       v.sp.position.set(p.pos.x, p.pos.y);
       v.sp.rotation = Math.atan2(p.vel.y, p.vel.x);
-      const isBig = p.kind === 'bigmissile';
+      const isBig = p.kind === 'bigmissile' || p.kind === 'tankbigmissile';
       const isMissile = isBig || p.kind === 'missile' || p.kind === 'tankmissile';
       if (isMissile) {
         v.trailAcc += dt;
@@ -1917,13 +1948,13 @@ export class Renderer {
     }
   }
 
-  private beam(from: Vec, to: Vec, level: number) {
+  private beam(from: Vec, to: Vec, level: number, color = BLUE) {
     const w = 3 + level + Math.sin(this.clock * 50) * 1.2;
     const g = this.beamG;
     g.moveTo(from.x, from.y); g.lineTo(to.x, to.y);
-    g.stroke({ width: w * 3, color: GOLD, alpha: 0.2, cap: 'round' });
+    g.stroke({ width: w * 3, color: color === BLUE ? GOLD : ACCENT, alpha: 0.2, cap: 'round' });
     g.moveTo(from.x, from.y); g.lineTo(to.x, to.y);
-    g.stroke({ width: w, color: BLUE, alpha: 0.85, cap: 'round' });
+    g.stroke({ width: w, color, alpha: 0.85, cap: 'round' });
     g.moveTo(from.x, from.y); g.lineTo(to.x, to.y);
     g.stroke({ width: Math.max(1, w * 0.35), color: 0xffffff, alpha: 1, cap: 'round' });
     g.circle(to.x, to.y, 6 + Math.sin(this.clock * 40) * 2).fill({ color: GOLD, alpha: 0.7 });

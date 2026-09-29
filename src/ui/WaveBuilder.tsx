@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Rocket, Trash2, Undo2 } from 'lucide-react';
 import { UNITS, UNIT_ORDER } from '../game/config';
 import { useGame } from '../state/store';
@@ -49,24 +49,25 @@ function useHoldRepeat(fire: () => void) {
   };
 }
 
-function UnitCard({ k, disabled, onAdd }: { k: UnitKind; disabled: boolean; onAdd: () => void }) {
+function UnitCard({ k, disabled, onAdd, onInfo }: {
+  k: UnitKind; disabled: boolean; onAdd: () => void; onInfo: (k: UnitKind | null) => void;
+}) {
   const def = UNITS[k];
   const hold = useHoldRepeat(onAdd);
-  // ran out of bricks mid-hold: stop the repeat
   useEffect(() => { if (disabled) hold.onPointerCancel(); }, [disabled, hold]);
   return (
     <button
       className={`neu unit-card${def.boss ? ' boss' : ''}`}
       disabled={disabled}
       {...hold}
+      onPointerEnter={() => onInfo(k)}
+      onPointerLeave={() => { hold.onPointerLeave(); onInfo(null); }}
+      onFocus={() => onInfo(k)}
       onContextMenu={(e) => e.preventDefault()}
-      title={def.desc}
     >
-      <span className="tag">{def.tag}</span>
-      <UnitIcon kind={k} size={def.boss === 'big' ? 36 : 30} />
-      <span className="nm">{def.name.toUpperCase()}</span>
-      <span className="cost"><Brick /> {def.cost}</span>
-      <span className="meta">{def.desc}</span>
+      <UnitIcon kind={k} size={28} />
+      <span className="nm">{def.name}</span>
+      <span className="cost"><Brick size={11} /> {def.cost}</span>
     </button>
   );
 }
@@ -79,62 +80,66 @@ export function WaveBuilder() {
   const clearDraft = useGame((s) => s.clearDraft);
   const launchWave = useGame((s) => s.launchWave);
   const queueRef = useRef<HTMLDivElement>(null);
+  const [info, setInfo] = useState<UnitKind | null>(null);
 
   const spent = draft.reduce((s, e) => s + UNITS[e.kind].cost, 0);
   const left = atkBricks - spent;
   const groups = groupDraft(draft);
   const totalHp = draft.reduce((s, e) => s + UNITS[e.kind].hp, 0);
-  const threat = draft.reduce((s, e) => s + UNITS[e.kind].leakDamage, 0);
 
-  // keep the newest chip in view
   useEffect(() => {
     const el = queueRef.current;
     if (el) el.scrollLeft = el.scrollWidth;
   }, [draft.length]);
 
+  const infoDef = info ? UNITS[info] : null;
+
   return (
     <div className="builder">
+      {infoDef && (
+        <div className="unit-info">
+          <b>{infoDef.name}</b>
+          <span className="ui-tag">{infoDef.tag}</span>
+          <span>{infoDef.hp.toLocaleString()} hp</span>
+          <span>{infoDef.leakDamage} {infoDef.leakDamage === 1 ? 'life' : 'lives'} if it leaks</span>
+          <em>{infoDef.desc}</em>
+        </div>
+      )}
       <div className="builder-top">
-        <div className="meter">
-          <div className="label">
-            <span>ATTACK BUDGET <em>(leftovers bank for later)</em></span>
-            <b><Brick /> {left} <span className="dim">/ {atkBricks}</span></b>
-          </div>
+        <div className="budget">
+          <div className="budget-num"><Brick size={13} /><b>{left}</b><span>/ {atkBricks}</span></div>
           <div className="bar"><div className="fill" style={{ width: `${Math.max(0, (left / Math.max(1, atkBricks)) * 100)}%` }} /></div>
         </div>
-        <div className="wave-readout">
-          <b>{draft.length}</b><span>TANKS</span>
-          <b>{totalHp.toLocaleString()}</b><span>HP</span>
-          <b>{threat}</b><span>MAX LEAK</span>
+        <div className="queue" ref={queueRef}>
+          {draft.length === 0
+            ? <span className="hint">Tap a tank to add it, hold to add several. Unspent bricks carry over.</span>
+            : groups.map((g, gi) => (
+              <button key={gi} className="queue-chip" onClick={() => removeUnit(g.lastIndex)} title="Remove one">
+                <UnitIcon kind={g.kind} size={22} />
+                {g.count > 1 && <span className="chip-count">{g.count}</span>}
+              </button>
+            ))}
         </div>
-      </div>
-
-      <div className="queue" ref={queueRef}>
-        {draft.length === 0 && <span className="hint">Tap a tank to add it — <b>hold</b> to add a bunch. First in line leads the charge.</span>}
-        {groups.length > 0 && <span className="hint lead">GO →</span>}
-        {groups.map((g, gi) => (
-          <div key={gi} className="queue-chip" onClick={() => removeUnit(g.lastIndex)} title="Tap to remove one">
-            <UnitIcon kind={g.kind} size={26} />
-            {g.count > 1 && <span className="chip-count">×{g.count}</span>}
-          </div>
-        ))}
-        {draft.length > 0 && (
-          <div className="queue-tools">
-            <button className="neu" onClick={() => removeUnit(draft.length - 1)}><Undo2 size={13} strokeWidth={2.5} /></button>
-            <button className="neu" onClick={clearDraft}><Trash2 size={13} strokeWidth={2.5} /> CLEAR</button>
-          </div>
-        )}
+        <div className="queue-meta">
+          <span><b>{draft.length}</b> tanks</span>
+          <span><b>{totalHp.toLocaleString()}</b> hp</span>
+        </div>
+        <button className="neu tool-btn" disabled={draft.length === 0} onClick={() => removeUnit(draft.length - 1)} title="Undo">
+          <Undo2 size={15} strokeWidth={2.5} />
+        </button>
+        <button className="neu tool-btn" disabled={draft.length === 0} onClick={clearDraft} title="Clear">
+          <Trash2 size={15} strokeWidth={2.5} />
+        </button>
       </div>
 
       <div className="builder-bottom">
         <div className="card-row">
           {UNIT_ORDER.map((k) => (
-            <UnitCard key={k} k={k} disabled={UNITS[k].cost > left} onAdd={() => addUnit(k)} />
+            <UnitCard key={k} k={k} disabled={UNITS[k].cost > left} onAdd={() => addUnit(k)} onInfo={setInfo} />
           ))}
         </div>
-
         <button className={`neu launch-btn att${draft.length > 0 ? ' hot' : ''}`} disabled={draft.length === 0} onClick={launchWave}>
-          <Rocket size={22} strokeWidth={2.5} /> <span>LAUNCH<br />WAVE</span>
+          <Rocket size={20} strokeWidth={2.5} /> LAUNCH
         </button>
       </div>
     </div>

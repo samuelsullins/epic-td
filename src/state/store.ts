@@ -1,11 +1,13 @@
 import { create } from 'zustand';
 import {
-  ABILITIES, COMBO_WINDOW, ROUNDS, SLOTS, START_LIVES, TOWERS, UNITS,
+  ABILITIES, COMBO_WINDOW, ROUNDS, START_LIVES, TOWERS, UNITS,
   attackerBudget, comboBonus, defenderCatchUp, defenderIncome, DEF_START_BRICKS, LEAK_REWARD, SELL_RATIO,
   SHUTOUT_PITY,
 } from '../game/config';
 import { Renderer } from '../game/renderer';
 import { Sim } from '../game/sim';
+import { MAP, generateMap, randomSeed } from '../game/map';
+import { applyMap } from '../game/path';
 import { setMusicIntensity, sfx } from '../game/audio';
 import {
   aiDefenderChoice, aiDraftWave, aiUseAbilities, newDefenderMemory, rememberWave,
@@ -77,9 +79,11 @@ interface GameState {
 
   selection: Selection;
   winner: 'attacker' | 'defender' | null;
+  mapSeed: number;
 
   // actions
   startMatch: (mode?: GameMode) => void;
+  rerollMap: () => void;
   quitToTitle: () => void;
   beginRound: () => void;
   continueFromIntro: () => void;
@@ -156,7 +160,7 @@ function updateRangePreview(state: { phase: Phase; selection: Selection }) {
     const t = sim.towers.find((x) => x.id === (state.selection as { towerId: number }).towerId);
     renderer.setRangePreview(t ? [{ pos: t.pos, range: TOWERS[t.kind].levels[t.level - 1].range }] : []);
   } else if (state.selection?.kind === 'slot') {
-    renderer.setRangePreview([{ pos: SLOTS[state.selection.slot], range: 170 }]);
+    renderer.setRangePreview([{ pos: MAP.slots[state.selection.slot], range: 170 }]);
   } else {
     renderer.setRangePreview([]);
   }
@@ -184,17 +188,20 @@ function cpuDefenderSpend(reserve: number, maxActions: number) {
 
 const CPU_MIDWAVE_RESERVE = 90;
 /** the CPU defender plays a little dumber than a person, so it gets a stipend */
-const CPU_DEF_BONUS = 1.15;
+const CPU_DEF_BONUS = 1.1;
+/** the CPU attacker in Solo: Defend drafts with a little extra */
+const CPU_ATK_BONUS = 1.1;
 function defMult(mode: GameMode) { return mode === 'soloAtk' ? CPU_DEF_BONUS : 1; }
 function cpuBuildReserve(round: number) { return 40 + round * 14; }
 
 function grantAttackerBudget() {
-  const { round, lastSummary } = useGame.getState();
+  const { round, lastSummary, mode } = useGame.getState();
   let budget = attackerBudget(round);
   if (lastSummary) {
     budget += lastSummary.livesLost * LEAK_REWARD;
     if (lastSummary.pity) budget += SHUTOUT_PITY;
   }
+  if (mode === 'soloDef') budget = Math.round(budget * CPU_ATK_BONUS);
   useGame.setState((s) => ({ atkBricks: s.atkBricks + budget }));
 }
 
@@ -234,6 +241,15 @@ export const useGame = create<GameState>((set, get) => ({
   banner: null,
   selection: null,
   winner: null,
+  mapSeed: MAP.seed,
+
+  rerollMap: () => {
+    applyMap(generateMap(randomSeed()));
+    sim.reset();
+    renderer.resetBoard();
+    set({ mapSeed: MAP.seed });
+    sfx('ui');
+  },
 
   startMatch: (mode) => {
     sim.reset();
@@ -251,8 +267,10 @@ export const useGame = create<GameState>((set, get) => ({
   },
 
   quitToTitle: () => {
+    applyMap(generateMap(randomSeed()));
     sim.reset();
     renderer.resetBoard();
+    set({ mapSeed: MAP.seed });
     pendingEnd = null;
     set({ phase: 'title', paused: false, selection: null, armed: null, banner: null });
     setMusicIntensity(1);
@@ -480,7 +498,7 @@ export const useGame = create<GameState>((set, get) => ({
           if (def.boss === 'big') {
             hitstop(160); slowmo(0.25, 1300);
             renderer.bossDeath(ev.pos, def.radius);
-            showBanner('BOSS DOWN!', 'def', def.name, 1600);
+            showBanner('BOSS DOWN', 'def', def.name.toUpperCase(), 1600);
           } else if (def.boss === 'mini') {
             hitstop(90); slowmo(0.45, 600);
             renderer.bossDeath(ev.pos, def.radius);
@@ -506,11 +524,11 @@ export const useGame = create<GameState>((set, get) => ({
         case 'spawn': {
           const def = UNITS[ev.kind];
           if (def.boss === 'big') {
-            showBanner('WARNING', 'boss', `${def.name} INCOMING`, 2400);
+            showBanner('BOSS', 'boss', def.name.toUpperCase(), 2400);
             sfx('boss');
             renderer.addTrauma(0.6);
           } else if (def.boss === 'mini') {
-            showBanner(def.name.toUpperCase(), 'boss', 'mini-boss rolling in', 1500);
+            showBanner('MINI-BOSS', 'boss', def.name.toUpperCase(), 1500);
             renderer.addTrauma(0.3);
           }
           break;
@@ -520,7 +538,7 @@ export const useGame = create<GameState>((set, get) => ({
           break;
         case 'ability': {
           const ab = ABILITIES[ev.ability];
-          if (!ab.targeted) showBanner(`${ab.name}!`, ev.side, undefined, 1000);
+          if (!ab.targeted) showBanner(ab.name, ev.side, undefined, 1000);
           break;
         }
         case 'waveEnd': waveEnded = true; break;
@@ -587,7 +605,13 @@ export const useGame = create<GameState>((set, get) => ({
       pendingAt = now + 2300;
       slowmo(0.35, 900);
       renderer.punch(0.035, null);
-      showBanner(summary.livesLost === 0 ? 'FLAWLESS!' : 'WAVE CLEARED', 'def', undefined, 1800);
+      // worded for whoever is holding the device: in Solo: Attack a clean wave is bad news
+      if (s2.mode === 'soloAtk') {
+        if (summary.livesLost === 0) showBanner('WAVE STOPPED', 'atk', 'no tanks got through', 1800);
+        else showBanner(`${summary.livesLost} ${summary.livesLost === 1 ? 'LIFE' : 'LIVES'} TAKEN`, 'atk', undefined, 1800);
+      } else {
+        showBanner(summary.livesLost === 0 ? 'NO LEAKS' : 'WAVE CLEARED', 'def', undefined, 1800);
+      }
       sfx('wave_clear');
     }
   },

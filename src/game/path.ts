@@ -1,18 +1,28 @@
-import { PATH_POINTS } from './config';
+import { MAP, generateMap, randomSeed, type GameMap } from './map';
 import type { Vec } from './types';
 
 // Precomputed cumulative segment lengths for O(segments) position lookup.
-const segs: { a: Vec; b: Vec; len: number; start: number }[] = [];
-let total = 0;
-for (let i = 0; i < PATH_POINTS.length - 1; i++) {
-  const a = PATH_POINTS[i];
-  const b = PATH_POINTS[i + 1];
-  const len = Math.hypot(b.x - a.x, b.y - a.y);
-  segs.push({ a, b, len, start: total });
-  total += len;
+let segs: { a: Vec; b: Vec; len: number; start: number }[] = [];
+
+export let PATH_LENGTH = 0;
+
+/** swap in a new map; everything path-derived is rebuilt */
+export function applyMap(m: GameMap) {
+  const version = MAP.version + 1;
+  Object.assign(MAP, m, { version });
+  segs = [];
+  let total = 0;
+  for (let i = 0; i < MAP.path.length - 1; i++) {
+    const a = MAP.path[i];
+    const b = MAP.path[i + 1];
+    const len = Math.hypot(b.x - a.x, b.y - a.y);
+    segs.push({ a, b, len, start: total });
+    total += len;
+  }
+  PATH_LENGTH = total;
 }
 
-export const PATH_LENGTH = total;
+applyMap(generateMap(randomSeed()));
 
 export function pointAt(dist: number): { pos: Vec; angle: number } {
   if (dist <= 0) {

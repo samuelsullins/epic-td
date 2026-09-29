@@ -1,22 +1,33 @@
 // CPU opponents. Not geniuses — just scrappy enough to be a real fight.
-import { ABILITIES, PIP, SLOTS, TOWERS, TOWER_ORDER, UNITS, UNIT_ORDER } from './config';
+import { ABILITIES, BOMBER, PIP, TOWERS, TOWER_ORDER, UNITS, UNIT_ORDER } from './config';
+import { MAP } from './map';
 import { PATH_LENGTH, distance, pointAt } from './path';
 import type { Sim } from './sim';
 import type { AbilityKind, Side, Tower, TowerKind, UnitKind, Vec, WaveEntry } from './types';
 
 // ---------------- shared helpers ----------------
 
-const pathSamples: Vec[] = [];
-for (let d = 0; d <= PATH_LENGTH; d += 12) pathSamples.push(pointAt(d).pos);
+let pathSamples: Vec[] = [];
+let cacheVersion = -1;
+const coverCache = new Map<string, number>();
+
+/** path samples and coverage are per-map; rebuild when the map changes */
+function syncMap() {
+  if (cacheVersion === MAP.version) return;
+  cacheVersion = MAP.version;
+  coverCache.clear();
+  pathSamples = [];
+  for (let d = 0; d <= PATH_LENGTH; d += 12) pathSamples.push(pointAt(d).pos);
+}
 
 /** how much road a tower at this slot with this range can see (late road counts more) */
-const coverCache = new Map<string, number>();
 export function slotCoverage(slot: number, range: number): number {
+  syncMap();
   const key = `${slot}_${range}`;
   let c = coverCache.get(key);
   if (c === undefined) {
     c = 0;
-    const s = SLOTS[slot];
+    const s = MAP.slots[slot];
     pathSamples.forEach((p, i) => {
       if (p.x < 0) return;
       if (distance(p, s) <= range) c! += 1 + (i / pathSamples.length) * 0.6;
@@ -38,42 +49,46 @@ function weightedPick<T>(items: [T, number][]): T {
 
 // ---------------- CPU attacker ----------------
 
-type Plan = 'swarm' | 'armor' | 'siege' | 'sneak' | 'boss';
+type Plan = 'swarm' | 'armor' | 'siege' | 'sneak' | 'boss' | 'artillery';
 
 export function aiDraftWave(budget: number, round: number, towers: Tower[]): WaveEntry[] {
   const count = (k: TowerKind) => towers.filter((t) => t.kind === k).length;
   const aoe = count('arc') + count('swarm') + count('bertha') + count('emp');
   const ciws = count('ciws');
-  const clustered = towers.length;
+  const snipers = count('railgun') + count('lockon') + count('bertha');
 
   const plans: [Plan, number][] = [
-    ['swarm', aoe >= 3 ? 0.5 : 2],
-    ['armor', 1.5 + aoe * 0.4],
-    ['siege', ciws >= 2 ? 0.6 : 1.6 + clustered * 0.05],
-    ['sneak', 1.1],
-    ['boss', round >= 5 ? 1.2 + round * 0.1 : round >= 3 ? 0.6 : 0],
+    ['swarm', aoe >= 3 ? 0.4 : 1.6],
+    ['armor', 1.3 + aoe * 0.35],
+    ['siege', ciws >= 2 ? 0.5 : 1.5 + towers.length * 0.05],
+    ['sneak', 1],
+    ['artillery', round >= 3 ? 1 + snipers * 0.3 : 0.2],
+    ['boss', round >= 5 ? 1.2 + round * 0.12 : round >= 3 ? 0.6 : 0],
   ];
   const plan = weightedPick(plans);
 
   const weights: Record<UnitKind, number> = {
-    scout: 1, brawler: 2, splitter: 1, boomer: 0.8, hunter: 1, phantom: 0.8,
-    heavy: round >= 2 ? 1.2 : 0.4, shield: round >= 3 ? 0.7 : 0.2, disabler: round >= 3 ? 0.5 : 0,
-    offroad: round >= 3 ? 0.5 : 0, juggernaut: round >= 4 ? 0.4 : 0, behemoth: 0, mite: 0,
+    scout: 1, brawler: 2, decoy: round >= 2 ? 0.5 : 0.2, splitter: 1, boomer: 0.8, hunter: 1, phantom: 0.8,
+    heavy: round >= 2 ? 1.2 : 0.4, shield: round >= 3 ? 0.8 : 0.2, disabler: round >= 3 ? 0.5 : 0,
+    laser: round >= 3 ? 0.5 : 0, offroad: round >= 3 ? 0.5 : 0, lobber: round >= 4 ? 0.4 : 0,
+    juggernaut: round >= 4 ? 0.4 : 0, behemoth: 0, mite: 0,
   };
   switch (plan) {
     case 'swarm': weights.scout += 4; weights.splitter += 2; weights.brawler += 1; break;
-    case 'armor': weights.heavy += 3; weights.shield += 1.5; weights.juggernaut += round >= 3 ? 1 : 0; break;
+    case 'armor': weights.heavy += 3; weights.shield += 1.5; weights.decoy += 1; weights.juggernaut += round >= 3 ? 1 : 0; break;
     case 'siege': weights.hunter += 3; weights.boomer += 2; weights.disabler += 1.5; break;
     case 'sneak': weights.phantom += 3; weights.offroad += round >= 2 ? 2 : 0; weights.scout += 1; break;
-    case 'boss': weights.juggernaut += 2; weights.shield += 1.5; weights.heavy += 1; break;
+    case 'artillery': weights.lobber += 2; weights.laser += 2; weights.decoy += 1.5; weights.heavy += 1; break;
+    case 'boss': weights.juggernaut += 2; weights.shield += 1.5; weights.decoy += 1; weights.heavy += 1; break;
   }
-  if (ciws >= 2) { weights.hunter *= 0.3; weights.disabler *= 0.3; }
+  if (ciws >= 2) { weights.hunter *= 0.3; weights.disabler *= 0.3; weights.lobber *= 0.5; }
 
   const picks: UnitKind[] = [];
-  let left = budget * (0.9 + Math.random() * 0.1);
+  // mid-game, sometimes hold bricks back for a monster wave later
+  const hoard = round >= 3 && round <= 7 && plan !== 'boss' && Math.random() < 0.25;
+  let left = budget * (hoard ? 0.72 : 0.94 + Math.random() * 0.06);
 
-  // headliner boss when the plan (and the bank) allow it
-  if (plan === 'boss' && round >= 7 && left >= UNITS.behemoth.cost + 150) {
+  if (plan === 'boss' && round >= 6 && left >= UNITS.behemoth.cost + 160) {
     picks.push('behemoth');
     left -= UNITS.behemoth.cost;
   }
@@ -89,11 +104,12 @@ export function aiDraftWave(budget: number, round: number, towers: Tower[]): Wav
     left -= UNITS[k].cost;
   }
 
-  // formation: tough stuff up front, supports mid-column, swarm behind
+  // formation: decoys soak the first volleys, armor next, supports spread through, swarm behind
   const rank = (k: UnitKind): number => {
+    if (k === 'decoy') return 0.5 + Math.random() * 1.5;
     if (k === 'behemoth' || k === 'juggernaut') return 1;
     if (k === 'heavy') return 2;
-    if (k === 'shield') return 3 + Math.random() * 3;
+    if (k === 'shield') return 2 + Math.random() * 4;
     if (k === 'scout' || k === 'splitter') return 4 + Math.random() * 2;
     return 2.5 + Math.random() * 3;
   };
@@ -150,7 +166,7 @@ export function aiDefenderChoice(
   bricks -= reserve;
   if (bricks <= 0) return null;
 
-  const free = SLOTS.map((_, i) => i).filter((i) => !sim.towerAt(i));
+  const free = MAP.slots.map((_, i) => i).filter((i) => !sim.towerAt(i));
 
   const kindWeight = (k: TowerKind): number => {
     let w: number;
@@ -184,7 +200,7 @@ export function aiDefenderChoice(
         let c = slotCoverage(s, Math.min(range, 260)) - slotExposure(s) * shy;
         if (kind === 'bastion') {
           // domes go where the towers are
-          c = towers.filter((t) => distance(t.pos, SLOTS[s]) <= TOWERS.bastion.levels[0].range).length * 20;
+          c = towers.filter((t) => distance(t.pos, MAP.slots[s]) <= TOWERS.bastion.levels[0].range).length * 20;
         }
         c *= 0.85 + Math.random() * 0.3;
         if (c > best) { best = c; bestSlot = s; }
@@ -205,9 +221,9 @@ export function aiDefenderChoice(
   }
 
   if (build && upgrade) {
-    // early: go wide. later: go tall, unless the board is sparse
-    const wide = towers.length < 5 + round * 0.8;
-    return wide || Math.random() < 0.35 ? build : upgrade;
+    // a few towers first, then mostly tall: upgrades buy hp and damage per pad
+    const wide = towers.length < 4 + round * 0.5;
+    return wide || Math.random() < 0.25 ? build : upgrade;
   }
   return build ?? upgrade;
 }
@@ -220,6 +236,27 @@ function densest(points: Vec[], radius: number): { pos: Vec; n: number } | null 
     let n = 0;
     for (const q of points) if (distance(p, q) <= radius) n++;
     if (!best || n > best.n) best = { pos: p, n };
+  }
+  return best;
+}
+
+/** best line for a carpet bomb: the most tower value under the six blasts */
+function carpetTarget(sim: Sim): { pos: Vec; value: number } | null {
+  let best: { pos: Vec; value: number } | null = null;
+  const span = (BOMBER.bombs - 1) * BOMBER.spacing;
+  for (const anchor of sim.towers) {
+    for (const off of [-span / 2, -span / 4, 0, span / 4, span / 2]) {
+      const pos = { x: anchor.pos.x + off, y: anchor.pos.y };
+      let value = 0;
+      for (const tw of sim.towers) {
+        if (Math.abs(tw.pos.y - pos.y) > BOMBER.radius + 18) continue;
+        for (let i = 0; i < BOMBER.bombs; i++) {
+          const bx = pos.x + (i - (BOMBER.bombs - 1) / 2) * BOMBER.spacing;
+          if (Math.hypot(tw.pos.x - bx, tw.pos.y - pos.y) <= BOMBER.radius + 18) value += tw.invested * (1.3 - tw.hp / tw.maxHp);
+        }
+      }
+      if (!best || value > best.value) best = { pos, value };
+    }
   }
   return best;
 }
@@ -242,14 +279,16 @@ export function aiUseAbilities(sim: Sim, side: Side): { kind: AbilityKind; pos?:
     return null;
   }
 
-  // attacker
-  if (sim.towers.length === 0) return null;
+  // attacker: bomb the richest row, black out when the column is under the guns,
+  // nitro once the lead tanks are closing on the base
+  if (live.length === 0 || sim.towers.length === 0) return null;
   const inFight = live.filter((t) => sim.towers.some((tw) => distance(tw.pos, t.pos) < 170)).length;
   if (pips >= 3) {
-    const cluster = densest(sim.towers.map((t) => t.pos), 110);
-    if (cluster && cluster.n >= 2) return { kind: 'carpet', pos: { ...cluster.pos } };
+    const c = carpetTarget(sim);
+    if (c && c.value > 200) return { kind: 'carpet', pos: c.pos };
   }
-  if (pips >= 2 && inFight >= 6 && Math.random() < 0.01) return { kind: 'blackout' };
-  if (pips >= 1 && live.length >= 6 && Math.random() < 0.004) return { kind: 'nitro' };
+  if (pips >= 2 && inFight >= Math.max(5, live.length * 0.45) && sim.charge.atk < 290) return { kind: 'blackout' };
+  const lead = Math.max(...live.map((t) => t.dist));
+  if (pips >= 1 && sim.nitroT <= 0 && lead > PATH_LENGTH * 0.65 && sim.charge.atk < 200) return { kind: 'nitro' };
   return null;
 }

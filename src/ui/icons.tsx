@@ -125,6 +125,29 @@ function icon(kind: UnitKind) {
         <rect x="15" y="19.7" width="14" height="2.8" rx="1.4" fill={INK} />
         <circle cx="16" cy="16" r="3.6" fill="none" stroke={RED_L} strokeWidth="2" />
       </>);
+    case 'decoy':
+      return (<>
+        <rect
+          x="6" y="9" width="20" height="14" rx="5"
+          fill={RED} fillOpacity="0.3"
+          stroke={RED_D} strokeWidth="1.8" strokeDasharray="4 2.6"
+        />
+        <circle cx="16" cy="16" r="5.4" fill="none" stroke={RED_D} strokeWidth="2" />
+        <circle cx="16" cy="16" r="2.2" fill={RED_D} />
+      </>);
+    case 'laser':
+      return (<>
+        <rect x="6" y="9" width="17" height="14" rx="4" fill={RED} stroke={RED_D} strokeWidth="1.6" />
+        <rect x="16" y="14.4" width="8" height="3.2" rx="1.6" fill={INK} />
+        <circle cx="25" cy="16" r="3.2" fill="#f2d23b" stroke={INK} strokeWidth="1.4" />
+      </>);
+    case 'lobber':
+      return (<>
+        <rect x="5" y="10" width="22" height="13" rx="4" fill={RED} stroke={RED_D} strokeWidth="1.8" />
+        <circle cx="13" cy="16.5" r="5" fill={RED_D} />
+        <rect x="13" y="12.5" width="13" height="8" rx="4" fill={INK} />
+        <circle cx="13" cy="16.5" r="2.6" fill={RED} />
+      </>);
     case 'shield':
       return (<>
         <polygon points="16,5 25.5,10.5 25.5,21.5 16,27 6.5,21.5 6.5,10.5" fill={RED} stroke={RED_D} strokeWidth="1.6" />
