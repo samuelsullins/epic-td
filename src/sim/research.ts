@@ -1,0 +1,23 @@
+export interface ResearchNode { id: string; name: string; desc: (lv: number) => string; max: number; cost: number[]; big?: boolean; group: 'Arsenal' | 'Logistics' | 'Command'; }
+export const RESEARCH: ResearchNode[] = [
+  { id: 'ballistics', group: 'Arsenal', name: 'Ballistics', desc: l => `Vulcan and Railgun deal ${l * 8}% more damage`, max: 3, cost: [1, 1, 2] },
+  { id: 'ordnance', group: 'Arsenal', name: 'Ordnance', desc: l => `Mortar and Hydra blasts are ${l * 8}% bigger and hit ${l * 6}% harder`, max: 3, cost: [1, 2, 2] },
+  { id: 'thermal', group: 'Arsenal', name: 'Thermal core', desc: l => `Inferno and Helios deal ${l * 8}% more damage`, max: 3, cost: [1, 1, 2] },
+  { id: 'cryogenics', group: 'Arsenal', name: 'Cryogenics', desc: l => `Shatter deals ${l * 25}% more damage and chill lasts ${l * 20}% longer`, max: 3, cost: [1, 1, 2] },
+  { id: 'arc', group: 'Arsenal', name: 'Arc theory', desc: l => `Tesla deals ${l * 8}% more damage and chains ${l} more time${l > 1 ? 's' : ''}`, max: 2, cost: [1, 2] },
+  { id: 'optics', group: 'Arsenal', name: 'Optics', desc: l => `All towers get ${l * 3}% more range`, max: 3, cost: [1, 2, 3] },
+  { id: 'credits', group: 'Logistics', name: 'Supply drop', desc: l => `Start each mission with ${l * 60} more credits`, max: 3, cost: [1, 1, 2] },
+  { id: 'salvage', group: 'Logistics', name: 'Salvage', desc: l => `Kills pay ${l * 4}% more`, max: 3, cost: [1, 2, 3] },
+  { id: 'assembly', group: 'Logistics', name: 'Fast assembly', desc: l => `Upgrades cost ${l * 4}% less`, max: 3, cost: [1, 2, 3] },
+  { id: 'plating', group: 'Logistics', name: 'Core plating', desc: l => `Reactor core has ${l * 3} more integrity`, max: 2, cost: [1, 2] },
+  { id: 'capacitors', group: 'Command', name: 'Capacitors', desc: l => `Energy recharges ${l * 15}% faster`, max: 3, cost: [1, 1, 2] },
+  { id: 'focus', group: 'Command', name: 'Lance focusing', desc: l => `Orbital Lance deals ${l * 15}% more damage and burns ${(l * 0.5).toFixed(1)} s longer`, max: 2, cost: [1, 2] },
+  { id: 'dilation', group: 'Command', name: 'Time dilation', desc: l => `Stasis Field lasts ${l} s longer`, max: 2, cost: [1, 1] },
+  { id: 'payload', group: 'Command', name: 'Heavy payload', desc: l => `Bombing Run deals ${l * 25}% more damage`, max: 2, cost: [1, 2] },
+  { id: 'coldsnap', group: 'Arsenal', name: 'Cold snap', desc: () => 'Shatter chills everything it splashes, so one shell can set off the next', max: 1, cost: [4], big: true },
+  { id: 'scrap', group: 'Logistics', name: 'Clean salvage', desc: () => 'Selling a tower always refunds everything you spent on it', max: 1, cost: [3], big: true },
+  { id: 'prefab', group: 'Logistics', name: 'Prefabs', desc: () => 'Vulcan, Mortar and Cryo towers arrive at level 2 for the same price', max: 1, cost: [6], big: true },
+  { id: 'siphon', group: 'Command', name: 'Siphon', desc: () => 'Every kill near the Orbital Lance gives back 2 energy', max: 1, cost: [3], big: true },
+  { id: 'laststand', group: 'Command', name: 'Last stand', desc: () => 'Once per mission, when the core drops to half, every enemy freezes for 5 s', max: 1, cost: [4], big: true },
+];
+export type ResearchState = Record<string, number>;
